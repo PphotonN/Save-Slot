@@ -1,5 +1,7 @@
 package com.saveslot.app.ui.viewmodel
 
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.Flow
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.saveslot.app.data.remote.SourceStatusTracker
@@ -21,6 +23,7 @@ data class SettingsUiState(
     val settings: UserSettings = UserSettings(),
     val sources: Map<DataSource, SourceStatus> = emptyMap(),
     val cacheSizeBytes: Long = 0L,
+    val offlineArtworkBytes: Long = 0L,
     val lastUpdate: Long = 0L,
     val hasVibrator: Boolean = true,
 )
@@ -32,6 +35,7 @@ class SettingsViewModel(
     private val libraryRepository: LibraryRepository,
     sourceStatusTracker: SourceStatusTracker,
     hasVibrator: Boolean,
+    offlineArtworkBytes: Flow<Long> = flowOf(0L),
 ) : ViewModel() {
 
     private val _message = MutableStateFlow<String?>(null)
@@ -42,11 +46,13 @@ class SettingsViewModel(
         sourceStatusTracker.statuses,
         gameRepository.cacheSizeBytes,
         gameRepository.lastUpdate,
-    ) { settings, sources, cacheSize, lastUpdate ->
+        offlineArtworkBytes,
+    ) { settings, sources, cacheSize, lastUpdate, artworkBytes ->
         SettingsUiState(
             settings = settings,
             sources = sources,
             cacheSizeBytes = cacheSize,
+            offlineArtworkBytes = artworkBytes,
             lastUpdate = lastUpdate,
             hasVibrator = hasVibrator,
         )
@@ -58,6 +64,10 @@ class SettingsViewModel(
 
     fun setHaptics(enabled: Boolean) {
         viewModelScope.launch { settingsRepository.setHaptics(enabled) }
+    }
+
+    fun setSounds(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setSounds(enabled) }
     }
 
     fun setReducedMotion(enabled: Boolean) {

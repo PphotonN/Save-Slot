@@ -34,7 +34,7 @@ open class GameSerializer(private val json: Json) {
      */
     fun repair(game: Game): Game {
         val platforms = PlatformNames.sanitize(game.platforms, isPlatform = true)
-        val genres = PlatformNames.sanitize(game.genres, isPlatform = false)
+        val genres = PlatformNames.genres(game.genres)
 
         val media = mutableMapOf<String, MediaRecord>()
         for ((key, record) in game.mediaByPlatform) {
@@ -91,6 +91,7 @@ internal fun CollectionEntryEntity.toDomain(game: Game, notes: List<Note>): Coll
         notes = notes,
         addedAt = addedAt,
         updatedAt = updatedAt,
+        inCollection = inCollection,
     )
 
 internal fun CollectionEntry.toEntity(serializer: GameSerializer): CollectionEntryEntity =
@@ -105,6 +106,7 @@ internal fun CollectionEntry.toEntity(serializer: GameSerializer): CollectionEnt
         rating = rating,
         addedAt = addedAt,
         updatedAt = updatedAt,
+        inCollection = inCollection,
     )
 
 internal fun NoteEntity.toDomain(): Note = Note(

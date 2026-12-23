@@ -9,12 +9,12 @@ plugins {
 
 android {
     namespace = "com.saveslot.app"
-    compileSdk = 37
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.saveslot.app"
         minSdk = 26
-        targetSdk = 37
+        targetSdk = 36
         versionCode = 40
         versionName = "1.0.0-native"
     }
@@ -35,6 +35,8 @@ android {
     buildTypes {
         debug {
             signingConfig = signingConfigs.getByName("development")
+            // Phones plus the x86_64 emulator.
+            ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
         }
         release {
             isMinifyEnabled = true
@@ -43,6 +45,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+            // The on-device translator carries ~16 MB of native code per ABI; every phone this
+            // build is for is 64-bit ARM, so shipping the other three would quadruple the APK.
+            ndk { abiFilters += listOf("arm64-v8a") }
             // Development signing: the upstream project ships a test key, not a release key.
             signingConfig = signingConfigs.getByName("development")
         }
@@ -113,8 +118,19 @@ dependencies {
     implementation(libs.coil.compose)
     implementation(libs.coil.network.okhttp)
     implementation(libs.okhttp)
+    // Trailer playback. Streams only: no CacheDataSource is configured, so video never hits disk.
+    implementation(libs.media3.exoplayer)
+    implementation(libs.media3.exoplayer.hls)
+    implementation(libs.media3.exoplayer.dash)
+    implementation(libs.media3.ui)
+    // On-device description translation: the model downloads once, text never leaves the phone.
+    implementation(libs.mlkit.translate)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
+    // Installs the Compose libraries' baseline profiles on a sideloaded APK, so scrolling and
+    // navigation run ahead-of-time compiled code from the first launch instead of after hours of
+    // JIT warm-up (Play would otherwise do this through cloud profiles).
+    implementation(libs.androidx.profileinstaller)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

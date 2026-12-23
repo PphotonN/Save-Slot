@@ -71,6 +71,8 @@ data class CollectionEntry(
     val notes: List<Note> = emptyList(),
     val addedAt: Long,
     val updatedAt: Long,
+    /** False when only notes are kept for this game; see CollectionEntryEntity.inCollection. */
+    val inCollection: Boolean = true,
 )
 
 /** A note joined with the game it belongs to, for the notes journal. */

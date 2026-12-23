@@ -1,5 +1,7 @@
 package com.saveslot.app.ui.components
 
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -100,7 +102,14 @@ fun SearchField(
         modifier = modifier
             .fillMaxWidth()
             .focusRequester(focusRequester),
-        placeholder = { Text("Знайти будь-яку гру…") },
+        placeholder = { Text("Назва гри, серії чи студії…") },
+        shape = RoundedCornerShape(18.dp),
+        colors = OutlinedTextFieldDefaults.colors(
+            unfocusedContainerColor = MaterialTheme.colorScheme.surface,
+            focusedContainerColor = MaterialTheme.colorScheme.surface,
+            unfocusedBorderColor = LocalSaveSlotColors.current.lineSoft,
+            focusedBorderColor = MaterialTheme.colorScheme.primary,
+        ),
         leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
         trailingIcon = {
             if (query.isNotEmpty()) {

@@ -27,6 +27,7 @@ class SaveSlotViewModelFactory(
                     gameRepository = app.gameRepository,
                     libraryRepository = app.libraryRepository,
                     taxonomyRepository = app.taxonomyRepository,
+                    snapshot = app.discoverSnapshot,
                 )
             }
 
@@ -35,6 +36,7 @@ class SaveSlotViewModelFactory(
                 SearchViewModel(
                     gameRepository = app.gameRepository,
                     taxonomyRepository = app.taxonomyRepository,
+                    searchHistory = app.searchHistory,
                 )
             }
 
@@ -44,6 +46,8 @@ class SaveSlotViewModelFactory(
                     gameId = gameId,
                     gameRepository = app.gameRepository,
                     libraryRepository = app.libraryRepository,
+                    trailerRepository = app.trailerRepository,
+                    translator = app.descriptionTranslator,
                 )
             }
 
@@ -60,16 +64,20 @@ class SaveSlotViewModelFactory(
                     libraryRepository = app.libraryRepository,
                     sourceStatusTracker = app.sourceStatusTracker,
                     hasVibrator = app.hapticsController.hasVibrator,
+                    offlineArtworkBytes = app.artworkVault.storedBytes,
                 )
             }
 
         fun slot(container: AppContainer, imageLoader: ImageLoader, context: android.content.Context) =
             SaveSlotViewModelFactory(container, imageLoader) { app, loader ->
                 SlotViewModel(
-                    context = context,
+                    // The view model outlives the activity across configuration changes; holding
+                    // the activity itself would leak it on every rotation.
+                    context = context.applicationContext,
                     imageLoader = loader,
                     modelLoader = app.cartridgeModelLoader,
                     hapticsController = app.hapticsController,
+                    sounds = app.slotSounds,
                     settingsRepository = app.settingsRepository,
                 )
             }

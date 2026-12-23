@@ -59,5 +59,6 @@ enum class DataSource(val key: String) {
 
 data class UserSettings(
     val haptics: Boolean = true,
+    val sounds: Boolean = true,
     val reducedMotion: Boolean = false,
 )

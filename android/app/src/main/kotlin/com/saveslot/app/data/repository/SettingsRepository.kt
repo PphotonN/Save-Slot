@@ -21,6 +21,7 @@ class SettingsRepository(context: Context) {
         UserSettings(
             // Haptics are the app's signature feedback, so they default on.
             haptics = preferences[KEY_HAPTICS] ?: true,
+            sounds = preferences[KEY_SOUNDS] ?: true,
             reducedMotion = preferences[KEY_REDUCED_MOTION] ?: false,
         )
     }
@@ -29,12 +30,17 @@ class SettingsRepository(context: Context) {
         dataStore.edit { it[KEY_HAPTICS] = enabled }
     }
 
+    suspend fun setSounds(enabled: Boolean) {
+        dataStore.edit { it[KEY_SOUNDS] = enabled }
+    }
+
     suspend fun setReducedMotion(enabled: Boolean) {
         dataStore.edit { it[KEY_REDUCED_MOTION] = enabled }
     }
 
     private companion object {
         val KEY_HAPTICS = booleanPreferencesKey("haptics")
+        val KEY_SOUNDS = booleanPreferencesKey("sounds")
         val KEY_REDUCED_MOTION = booleanPreferencesKey("reduced_motion")
     }
 }

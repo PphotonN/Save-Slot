@@ -50,7 +50,12 @@ class CartridgePreviewFactory(
      * every draw to a single thread is what makes the context valid for all of them.
      */
     private val glDispatcher = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "cartridge-gl")
+        // Background priority: card renders must never take CPU from the UI or render threads
+        // while a list is being flung.
+        Thread({
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            runnable.run()
+        }, "cartridge-gl")
     }.asCoroutineDispatcher()
 
     /**
@@ -92,6 +97,9 @@ class CartridgePreviewFactory(
         // Already drawn on a previous run or before an eviction: decode it instead of rendering.
         // Deliberately outside the GL lock, so reads do not queue behind an in-flight render.
         diskCache.read(key)?.let { stored ->
+            // Start the GPU upload now, on the render thread's own time, instead of during the
+            // first frame that draws the card.
+            stored.prepareToDraw()
             cache.put(key, stored)
             return stored
         }
@@ -125,6 +133,7 @@ class CartridgePreviewFactory(
             if (outcome.freshlyRendered && outcome.bitmap != null) {
                 diskCache.write(key, outcome.bitmap)
             }
+            outcome.bitmap?.prepareToDraw()
             outcome.bitmap
         }
     }
@@ -146,25 +155,30 @@ class CartridgePreviewFactory(
         val version = IntArray(2)
         if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) return failInit("eglInitialize")
 
-        val configAttributes = intArrayOf(
-            EGL14.EGL_RED_SIZE, 8,
-            EGL14.EGL_GREEN_SIZE, 8,
-            EGL14.EGL_BLUE_SIZE, 8,
-            EGL14.EGL_ALPHA_SIZE, 8,
-            EGL14.EGL_DEPTH_SIZE, 16,
-            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-            // A pbuffer, not a window surface: there is nothing on screen to attach to.
-            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
-            EGL14.EGL_NONE,
-        )
-        val configs = arrayOfNulls<EGLConfig>(1)
-        val configCount = IntArray(1)
-        if (!EGL14.eglChooseConfig(eglDisplay, configAttributes, 0, configs, 0, 1, configCount, 0) ||
-            configCount[0] == 0
-        ) {
-            return failInit("eglChooseConfig")
+        fun chooseConfig(samples: Int, depth: Int): EGLConfig? {
+            val attributes = mutableListOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_DEPTH_SIZE, depth,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                // A pbuffer, not a window surface: there is nothing on screen to attach to.
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+            )
+            if (samples > 0) attributes += listOf(EGL14.EGL_SAMPLE_BUFFERS, 1, EGL14.EGL_SAMPLES, samples)
+            attributes += EGL14.EGL_NONE
+            val configs = arrayOfNulls<EGLConfig>(1)
+            val count = IntArray(1)
+            val ok = EGL14.eglChooseConfig(eglDisplay, attributes.toIntArray(), 0, configs, 0, 1, count, 0)
+            return if (ok && count[0] > 0) configs[0] else null
         }
-        val config = configs[0] ?: return failInit("eglChooseConfig returned no config")
+        // Multisampled for smooth silhouettes on the angled cartridge; plain where unsupported.
+        val config = // 24-bit depth where offered: at 16 bits, parts a millimetre apart (the cartridge in the
+            // slot's throat, the contacts) fight for the same depth and flicker as they move.
+            chooseConfig(samples = 4, depth = 24) ?: chooseConfig(samples = 4, depth = 16)
+                ?: chooseConfig(samples = 0, depth = 24) ?: chooseConfig(samples = 0, depth = 16)
+            ?: return failInit("eglChooseConfig")
 
         val eglContext = EGL14.eglCreateContext(
             eglDisplay,
@@ -226,28 +240,28 @@ class CartridgePreviewFactory(
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
             activeProgram.use()
 
-            val camera = floatArrayOf(0f, 66f, 305f)
+            // Straight on, at the cartridge's own height: the card tilts the finished image as the
+            // list moves, so the render itself is the face of the cartridge, square to the eye.
+            val camera = floatArrayOf(0f, 62f, 320f)
             val projection = Mat4.perspective(
-                fovYRadians = (27.0 * Math.PI / 180.0).toFloat(),
+                fovYRadians = (26.0 * Math.PI / 180.0).toFloat(),
                 aspect = WIDTH.toFloat() / HEIGHT.toFloat(),
-                near = 1f,
-                far = 900f,
+                // Tight around the model (it spans ~20 units of depth at 320): depth precision is
+                // spent where the geometry is, not on empty space in front of the lens.
+                near = 220f,
+                far = 440f,
             )
-            val view = Mat4.lookAt(camera, floatArrayOf(0f, 60f, 0f), floatArrayOf(0f, 1f, 0f))
-            activeProgram.setCamera(Mat4.multiply(projection, view), camera)
+            val view = Mat4.lookAt(camera, floatArrayOf(0f, 62f, 0f), floatArrayOf(0f, 1f, 0f))
+            // Small renders get a fraction of the close-up's micro-detail, which would only alias.
+            activeProgram.setCamera(Mat4.multiply(projection, view), camera, detail = 0.35f)
 
-            // A slight three-quarter tilt so the cartridge reads as a solid object in a still image.
-            //
-            // The framing is deliberate: at translateY -1.5 and scale 0.965 the top of the mesh
-            // projects to y = 1.039 in clip space, just past the edge, so the cartridge was cropped
-            // along its top. Dropping it and easing the scale puts the whole model inside the frame
-            // with roughly even headroom (-0.885..0.900).
+            // A hair of downward tilt so the top edge catches the key light.
             val modelMatrix = Mat4.centeredTransform(
                 center = cartridgeCenter,
-                translateY = -8f,
-                rotationX = 0.045f,
-                rotationY = -0.08f,
-                scale = 0.92f,
+                translateY = 0f,
+                rotationX = 0.05f,
+                rotationY = 0f,
+                scale = 0.96f,
             )
             val texture = textureId.takeIf { it != 0 }
             for (group in groups) activeProgram.draw(group, modelMatrix, texture)
@@ -339,8 +353,8 @@ class CartridgePreviewFactory(
         const val TAG = ImageLog.TAG_PREVIEW
 
         /** Matches the card aspect ratio (roughly 0.77) at a size that stays sharp on a phone. */
-        const val WIDTH = 300
-        const val HEIGHT = 392
+        const val WIDTH = 360
+        const val HEIGHT = 468
 
         /** Share of the process heap the in-memory cartridges may occupy. */
         const val MEMORY_CACHE_FRACTION = 0.12

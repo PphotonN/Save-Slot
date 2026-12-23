@@ -1,5 +1,6 @@
 package com.saveslot.app.ui.screens
 
+import com.saveslot.app.ui.components.ScreenTitle
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -54,10 +55,11 @@ fun SettingsScreen(
     ) {
 
         item(key = "heading") {
-            SectionHeading(
+            ScreenTitle(
                 eyebrow = "СИСТЕМА",
                 title = "Налаштування",
-                modifier = Modifier.padding(horizontal = 16.dp),
+                subtitle = "Відчуття слота, джерела даних і пам'ять телефона",
+                modifier = Modifier.padding(horizontal = 20.dp),
             )
         }
 
@@ -100,6 +102,13 @@ fun SettingsScreen(
                     onCheckedChange = viewModel::setHaptics,
                     enabled = uiState.hasVibrator,
                 )
+                SwitchRow(
+                    title = "Звуки слота",
+                    description = "Ковзання картриджа, клацання фіксатора й пружина під час витягання. " +
+                        "У беззвучному режимі телефону вимкнені",
+                    checked = uiState.settings.sounds,
+                    onCheckedChange = viewModel::setSounds,
+                )
                 if (!uiState.hasVibrator) {
                     Text(
                         text = "Цей пристрій не має вібромотора.",
@@ -118,7 +127,7 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                     enabled = uiState.hasVibrator,
                 ) {
-                    Text("Перевірити хаптік-відгук")
+                    Text("Перевірити вібровідгук")
                 }
             }
         }
@@ -142,6 +151,23 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.primary,
                     )
                 }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Обкладинки й скріни колекції офлайн",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = formatBytes(uiState.offlineArtworkBytes),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
                 OutlinedButton(
                     onClick = viewModel::clearCache,
                     modifier = Modifier.fillMaxWidth(),
@@ -149,7 +175,7 @@ fun SettingsScreen(
                     Text("Очистити кеш метаданих")
                 }
                 Text(
-                    text = "Колекція й нотатки під час очищення кешу не видаляються.",
+                    text = "Колекція, нотатки й офлайн-обкладинки під час очищення кешу не видаляються.",
                     style = MaterialTheme.typography.bodySmall,
                     color = extraColors.muted,
                 )

@@ -100,6 +100,7 @@ class ProviderChain(private val clock: Clock = Clock.System) {
         tiers: List<List<BoxArtProvider>>,
         game: com.saveslot.app.domain.model.Game,
         platform: String,
+        timeoutScale: Float = 1f,
     ): MediaResult<String>? {
         for (tier in tiers) {
             val eligible = tier.filter { it.supports(game, platform) }
@@ -112,7 +113,7 @@ class ProviderChain(private val clock: Clock = Clock.System) {
                     async {
                         execute(
                             id = provider.id,
-                            timeoutMillis = provider.timeoutMillis,
+                            timeoutMillis = (provider.timeoutMillis * timeoutScale).toLong(),
                             fallback = null,
                             accept = { url: String? -> !url.isNullOrEmpty() },
                         ) { provider.boxArt(game, platform) }
@@ -142,9 +143,10 @@ class ProviderChain(private val clock: Clock = Clock.System) {
         val sources = LinkedHashSet<String>()
         val eligible = providers.filter { it.supports(game, platform) }
         for (index in eligible.indices step 2) {
+            // No cooldown filter here: screenshots are asked for once, when a game page opens,
+            // so there is no burst to protect a struggling source from — and skipping Steam after
+            // one slow feed request used to leave a PC game's gallery empty.
             val batch = eligible.subList(index, minOf(index + 2, eligible.size))
-                .filter { isAvailable(it.id) }
-            if (batch.isEmpty()) continue
             val results = coroutineScope {
                 batch.map { provider ->
                     async {

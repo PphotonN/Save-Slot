@@ -1,5 +1,6 @@
 package com.saveslot.app.data.remote.media
 
+import com.saveslot.app.core.coroutines.suspendRunCatching
 import androidx.collection.LruCache
 import com.saveslot.app.core.net.HttpClient
 import com.saveslot.app.core.net.asArray
@@ -51,7 +52,7 @@ class VndbProvider(
         return lock.withLock {
             cache[key]?.let { return@withLock it }
             statusTracker.set(DataSource.Vndb, SourceStatus.Loading)
-            val resolved = runCatching { fetchMedia(game, platform) }.getOrElse {
+            val resolved = suspendRunCatching { fetchMedia(game, platform) }.getOrElse {
                 statusTracker.set(DataSource.Vndb, SourceStatus.Error)
                 EMPTY
             }

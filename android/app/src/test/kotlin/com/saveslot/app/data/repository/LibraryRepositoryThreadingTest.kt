@@ -1,5 +1,7 @@
 package com.saveslot.app.data.repository
 
+import kotlinx.coroutines.flow.first
+import com.saveslot.app.domain.model.NoteType
 import app.cash.turbine.test
 import com.saveslot.app.data.local.CollectionDao
 import com.saveslot.app.data.local.CollectionEntryEntity
@@ -18,6 +20,8 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 /**
@@ -98,6 +102,64 @@ class LibraryRepositoryThreadingTest {
         )
     }
 
+    private fun repository(dao: FakeCollectionDao) = LibraryRepository(
+        collectionDao = dao,
+        recentGamesDao = FakeRecentGamesDao(),
+        serializer = serializer,
+        workDispatcher = Dispatchers.Default,
+    )
+
+    @Test
+    fun `removing a game from the collection keeps its notes`() = runTest {
+        val dao = FakeCollectionDao()
+        val repository = repository(dao)
+        repository.addToCollection(game("Q1"))
+        repository.addNote(game("Q1"), NoteType.Impression, "Title", "Body")
+
+        repository.removeFromCollection("Q1")
+
+        assertTrue(repository.entries.first().isEmpty())
+        assertFalse(repository.isInCollection("Q1"))
+        assertEquals(listOf("Body"), repository.notes.first().map { it.note.body })
+    }
+
+    @Test
+    fun `a note does not put the game in the collection`() = runTest {
+        val dao = FakeCollectionDao()
+        val repository = repository(dao)
+
+        repository.addNote(game("Q2"), NoteType.Technical, "", "Runs at 30 fps")
+
+        assertFalse(repository.isInCollection("Q2"))
+        assertTrue(repository.entries.first().isEmpty())
+        assertEquals("Q2", repository.notes.first().single().game.id)
+    }
+
+    @Test
+    fun `collecting a notes-only game keeps the notes, deleting the last note drops the row`() = runTest {
+        val dao = FakeCollectionDao()
+        val repository = repository(dao)
+        repository.addNote(game("Q3"), NoteType.Impression, "", "Great")
+
+        repository.addToCollection(game("Q3"))
+        assertTrue(repository.isInCollection("Q3"))
+        assertEquals(1, repository.entries.first().single().notes.size)
+
+        repository.removeFromCollection("Q3")
+        val noteId = repository.notes.first().single().note.id
+        repository.deleteNote(noteId)
+        assertNull(dao.entry("Q3"))
+    }
+
+    @Test
+    fun `removing a game without notes deletes its row`() = runTest {
+        val dao = FakeCollectionDao()
+        val repository = repository(dao)
+        repository.addToCollection(game("Q4"))
+        repository.removeFromCollection("Q4")
+        assertNull(dao.entry("Q4"))
+    }
+
     private fun entity(id: String) = CollectionEntryEntity(
         gameId = id,
         payload = serializer.encode(game(id)),
@@ -126,6 +188,8 @@ class LibraryRepositoryThreadingTest {
         override suspend fun entry(gameId: String): CollectionEntryEntity? =
             entries.value.firstOrNull { it.gameId == gameId }
 
+        override suspend fun allEntries(): List<CollectionEntryEntity> = entries.value
+
         override suspend fun upsert(entry: CollectionEntryEntity) {
             entries.value = entries.value.filterNot { it.gameId == entry.gameId } + entry
         }
@@ -142,6 +206,8 @@ class LibraryRepositoryThreadingTest {
             notes.value = notes.value.filterNot { it.id == noteId }
         }
         override suspend fun clearNotes() { notes.value = emptyList() }
+        override suspend fun noteGameId(noteId: String): String? = notes.value.firstOrNull { it.id == noteId }?.gameId
+        override suspend fun noteCount(gameId: String): Int = notes.value.count { it.gameId == gameId }
     }
 
     private class FakeRecentGamesDao : RecentGamesDao {

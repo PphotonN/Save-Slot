@@ -1,5 +1,12 @@
 package com.saveslot.app.ui.viewmodel
 
+import com.saveslot.app.ui.util.gamesCount
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.combine
+import com.saveslot.app.domain.model.PlayStatus
+import com.saveslot.app.data.local.DiscoverSnapshot
+import com.saveslot.app.core.coroutines.suspendRunCatching
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.saveslot.app.data.repository.GameRepository
@@ -9,6 +16,7 @@ import com.saveslot.app.domain.discover.DiscoverSession
 import com.saveslot.app.domain.model.Game
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,6 +28,14 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+data class LibraryStats(
+    val collected: Int = 0,
+    val playing: Int = 0,
+    val backlog: Int = 0,
+    val finished: Int = 0,
+    val notes: Int = 0,
+)
 
 data class DiscoverUiState(
     val games: List<Game> = emptyList(),
@@ -40,7 +56,42 @@ class DiscoverViewModel(
     private val gameRepository: GameRepository,
     private val libraryRepository: LibraryRepository,
     private val taxonomyRepository: TaxonomyRepository,
+    private val snapshot: DiscoverSnapshot? = null,
 ) : ViewModel() {
+
+    /** Collection games on the "playing" shelves: the home screen's first row. */
+    val playing: StateFlow<List<Game>> = libraryRepository.entries
+        .map { entries ->
+            entries.filter { it.status == PlayStatus.Playing || it.status == PlayStatus.Replaying }
+                .sortedByDescending { it.updatedAt }
+                .map { it.game }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptyList())
+
+    private val pickSeed = kotlin.random.Random.nextInt(0, 1_000)
+    private val backlogRoll = MutableStateFlow(0)
+
+    /** One game from the backlog, offered as "what next"; another one on request. */
+    val backlogPick: StateFlow<Game?> = combine(libraryRepository.entries, backlogRoll) { entries, roll ->
+        val backlog = entries.filter { it.status == PlayStatus.Planned }
+        if (backlog.isEmpty()) null else backlog[Math.floorMod(pickSeed + roll, backlog.size)].game
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), null)
+
+    /** Headline numbers for the archive strip. */
+    val stats: StateFlow<LibraryStats> = combine(libraryRepository.entries, libraryRepository.notes) { entries, notes ->
+        LibraryStats(
+            collected = entries.size,
+            playing = entries.count { it.status == PlayStatus.Playing || it.status == PlayStatus.Replaying },
+            backlog = entries.count { it.status == PlayStatus.Planned },
+            finished = entries.count { it.status == PlayStatus.Completed || it.status == PlayStatus.CompletedFully },
+            notes = notes.size,
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), LibraryStats())
+
+
+    fun rerollBacklogPick() {
+        backlogRoll.value++
+    }
 
     private val _uiState = MutableStateFlow(DiscoverUiState())
     val uiState: StateFlow<DiscoverUiState> = _uiState.asStateFlow()
@@ -52,7 +103,13 @@ class DiscoverViewModel(
     )
 
     private var session = newSession()
-    private var loadJob: Job? = null
+
+    /**
+     * Parent of everything one selection starts — page loads and cover lookups alike — so a refresh
+     * stops all of it. Without it, covers still resolving for the previous selection kept the
+     * network busy, and a page load that outlived its session appended to the new rail.
+     */
+    private var sessionJob: Job = newSessionJob()
 
     /** Covers resolved but not yet published to the rail. */
     private val pendingArtwork = mutableMapOf<String, Game>()
@@ -70,48 +127,78 @@ class DiscoverViewModel(
         refresh(initial = true)
     }
 
-    /** Starts a fresh selection. [initial] only affects the status text and batch size. */
+    /**
+     * Starts a fresh selection. On the first one the shelf opens with the games found last time,
+     * so there is something to browse at once, and new finds are appended behind them.
+     */
     fun refresh(initial: Boolean = false) {
-        loadJob?.cancel()
+        sessionJob.cancel()
+        sessionJob = newSessionJob()
+        synchronized(pendingArtwork) { pendingArtwork.clear() }
         session = newSession()
         _uiState.value = DiscoverUiState(
             isLoading = true,
             status = if (initial) "Підготовка каталогу…" else "Завантаження випадкових ігор…",
         )
-        loadJob = viewModelScope.launch {
+        viewModelScope.launch(sessionJob) {
+            val remembered = if (initial) snapshot?.load().orEmpty() else emptyList()
+            if (remembered.isNotEmpty()) {
+                _uiState.update { it.copy(games = remembered, status = "${gamesCount(remembered.size)} у добірці") }
+                session.excludeAll(remembered.map { it.id })
+                remembered.forEach { resolveArtwork(it) }
+            }
             // Games the user already opened are poor suggestions; skip them this session.
-            val alreadySeen = runCatching { libraryRepository.recent.first().map { it.id } }
+            val alreadySeen = suspendRunCatching { libraryRepository.recent.first().map { it.id } }
                 .getOrDefault(emptyList())
             session.excludeAll(alreadySeen)
-            loadBatch(targetCount = INITIAL_BATCH)
+            loadBatch(targetCount = if (remembered.isEmpty()) INITIAL_BATCH else NEXT_BATCH)
+        }
+    }
+
+    private var snapshotJob: Job? = null
+
+    /** Keeps the newest finds with covers for the next launch, a moment after the shelf settles. */
+    private fun scheduleSnapshot() {
+        val store = snapshot ?: return
+        snapshotJob?.cancel()
+        snapshotJob = viewModelScope.launch {
+            delay(SNAPSHOT_DELAY_MILLIS)
+            val keep = _uiState.value.games.filter { it.verifiedCover != null }.takeLast(SNAPSHOT_SIZE)
+            if (keep.size >= MIN_SNAPSHOT_SIZE) store.save(keep)
         }
     }
 
     /** Called as the rail nears its end. */
     fun loadMore() {
         if (_uiState.value.isLoading) return
-        loadJob = viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true) }
+        _uiState.update { it.copy(isLoading = true) }
+        viewModelScope.launch(sessionJob) {
             loadBatch(targetCount = NEXT_BATCH)
         }
     }
 
     private suspend fun loadBatch(targetCount: Int) {
-        val found = runCatching { session.loadMore(targetCount) }.getOrDefault(emptyList())
+        // Each group of games is published as soon as it is found: waiting for the whole batch
+        // left the first launch on a spinner for half a minute on a slow connection.
+        suspendRunCatching {
+            session.loadMore(targetCount) { fresh ->
+                _uiState.update { current ->
+                    val games = current.games + fresh
+                    current.copy(games = games, status = "${gamesCount(games.size)} у добірці")
+                }
+                fresh.forEach { resolveArtwork(it) }
+            }
+        }
         _uiState.update { current ->
-            val games = current.games + found
             current.copy(
-                games = games,
                 isLoading = false,
                 status = when {
-                    games.isEmpty() ->
+                    current.games.isEmpty() ->
                         "Не вдалося завантажити добірку. Перевір підключення або повтори спробу."
-                    else -> "${games.size} ігор у добірці"
+                    else -> "${gamesCount(current.games.size)} у добірці"
                 },
             )
         }
-        taxonomyRepository.learnFrom(found)
-        found.forEach { resolveArtwork(it) }
     }
 
     /**
@@ -124,8 +211,8 @@ class DiscoverViewModel(
      * at once would otherwise publish eight new list instances, each rebuilding the rail's state.
      */
     private fun resolveArtwork(game: Game) {
-        viewModelScope.launch {
-            val resolved = runCatching { gameRepository.resolveMedia(game) }.getOrNull() ?: return@launch
+        viewModelScope.launch(sessionJob) {
+            val resolved = suspendRunCatching { gameRepository.resolveMedia(game) }.getOrNull() ?: return@launch
             synchronized(pendingArtwork) { pendingArtwork[resolved.id] = resolved }
             artworkRefreshes.tryEmit(Unit)
         }
@@ -139,7 +226,10 @@ class DiscoverViewModel(
         _uiState.update { current ->
             current.copy(games = current.games.map { resolved[it.id] ?: it })
         }
+        scheduleSnapshot()
     }
+
+    private fun newSessionJob(): Job = SupervisorJob(viewModelScope.coroutineContext[Job])
 
     private fun newSession() = DiscoverSession(
         gameRepository = gameRepository,
@@ -148,6 +238,9 @@ class DiscoverViewModel(
 
     private companion object {
         const val INITIAL_BATCH = 8
+        const val SNAPSHOT_SIZE = 12
+        const val MIN_SNAPSHOT_SIZE = 4
+        const val SNAPSHOT_DELAY_MILLIS = 1_500L
         const val NEXT_BATCH = 6
         const val STOP_TIMEOUT_MILLIS = 5_000L
 

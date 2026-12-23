@@ -1,5 +1,6 @@
 package com.saveslot.app.data.remote.commons
 
+import com.saveslot.app.core.coroutines.suspendRunCatching
 import com.saveslot.app.core.net.HttpClient
 import com.saveslot.app.core.net.asArray
 import com.saveslot.app.core.net.asInt
@@ -17,7 +18,7 @@ import com.saveslot.app.data.remote.wikipedia.WikiImage
 class CommonsDataSource(private val httpClient: HttpClient) {
 
     /** Full-text search restricted to the File namespace (6). */
-    suspend fun searchFiles(query: String, limit: Int): List<String> = runCatching {
+    suspend fun searchFiles(query: String, limit: Int): List<String> = suspendRunCatching {
         val url = buildString {
             append("$API?origin=*&action=query&format=json&list=search")
             append("&srnamespace=6&srlimit=$limit&srsearch=${query.urlEncoded()}")
@@ -31,7 +32,7 @@ class CommonsDataSource(private val httpClient: HttpClient) {
         val trimmed = category.trim()
         if (trimmed.isEmpty()) return emptyList()
         val title = if (trimmed.startsWith("Category:")) trimmed else "Category:$trimmed"
-        return runCatching {
+        return suspendRunCatching {
             val url = buildString {
                 append("$API?origin=*&action=query&format=json&formatversion=2")
                 append("&list=categorymembers&cmnamespace=6&cmtype=file&cmlimit=$limit")
@@ -49,7 +50,7 @@ class CommonsDataSource(private val httpClient: HttpClient) {
         timeoutMillis: Long = 2_400,
     ): List<WikiImage> {
         if (fileTitles.isEmpty()) return emptyList()
-        return runCatching {
+        return suspendRunCatching {
             val url = buildString {
                 append("$API?origin=*&action=query&format=json&formatversion=2")
                 append("&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=$thumbWidth")

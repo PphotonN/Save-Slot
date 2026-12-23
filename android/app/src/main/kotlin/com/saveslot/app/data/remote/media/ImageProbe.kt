@@ -20,6 +20,15 @@ data class ImageMeta(val ok: Boolean, val width: Int, val height: Int) {
     /** True when the image is at least [ratio] times wider than it is tall. */
     fun widerThanTallBy(ratio: Double): Boolean = ok && width >= height * ratio
 
+    /**
+     * Shaped like a retail box of any console: from a landscape SNES or N64 box (about 0.7 tall
+     * per wide) through a square Game Boy Advance or PlayStation case to a tall DVD keep case.
+     * Banners, logos and strips fall outside it. Only for sources that are box art by
+     * construction (a per-system box-art folder); open searches keep their stricter checks.
+     */
+    fun isBoxShaped(): Boolean = ok && width >= 64 && height >= 64 &&
+        height >= width * 0.55 && height <= width * 1.75
+
     companion object {
         val MISSING = ImageMeta(ok = false, width = 0, height = 0)
     }

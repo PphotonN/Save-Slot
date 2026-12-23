@@ -16,11 +16,15 @@
         android:label="@string/app_name"
         android:supportsRtl="false"
         android:theme="@style/Theme.SaveSlot">
+        <!-- Lets on-device profilers sample the release build; it does not make it debuggable. -->
+        <profileable android:shell="true" />
+
 
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode|density|fontScale"
             android:exported="true"
+            android:screenOrientation="portrait"
             android:theme="@style/Theme.SaveSlot"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>

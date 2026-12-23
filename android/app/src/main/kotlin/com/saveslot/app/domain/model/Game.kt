@@ -16,6 +16,10 @@ data class Game(
     val originalTitle: String = title,
     val aliases: List<String> = emptyList(),
     val description: String = "",
+    /** Ukrainian translation of [description], made on the device at the user's request. */
+    val translatedDescription: String = "",
+    /** [String.hashCode] of the description that was translated; a newer description voids it. */
+    val translatedDescriptionOf: Int = 0,
     val year: Int? = null,
     val platforms: List<String> = emptyList(),
     val genres: List<String> = emptyList(),
@@ -23,6 +27,8 @@ data class Game(
     val publishers: List<String> = emptyList(),
     val series: List<String> = emptyList(),
     val steamAppId: String? = null,
+    /** YouTube video ids Wikidata records for the game (P1651) — usually official trailers. */
+    val youtubeVideoIds: List<String> = emptyList(),
     val commonsCategory: String? = null,
     /** Provisional artwork straight off the Wikidata/Wikipedia entity, not yet validated. */
     val provisionalCover: String? = null,
@@ -44,13 +50,19 @@ data class Game(
         return copy(mediaByPlatform = mediaByPlatform + (key to record))
     }
 
+    /** The stored translation, if it was made from the description shown now. */
+    val currentTranslation: String?
+        get() = translatedDescription.takeIf {
+            it.isNotBlank() && translatedDescriptionOf == description.hashCode()
+        }
+
     /** Artwork that passed provider validation, if any. */
     val verifiedCover: String?
         get() = mediaFor().boxArt
 
     /** Best cover to show right now, preferring verified artwork over the provisional entity image. */
     val displayCover: String?
-        get() = verifiedCover ?: provisionalCover
+        get() = verifiedCover
 
     val screenshots: List<String>
         get() = mediaFor().screenshots
@@ -78,4 +90,17 @@ data class MediaRecord(
     val screenshotSource: String? = null,
     val screenshotsResolved: Boolean = false,
     val screenshotsCheckedAt: Long = 0L,
+)
+
+/**
+ * A trailer to play. Only where to find it is ever stored — the video itself is always streamed,
+ * never cached: a few trailers would outweigh the whole artwork cache.
+ */
+data class Trailer(
+    val title: String,
+    val thumbnailUrl: String?,
+    /** An adaptive (HLS/DASH) or progressive stream the in-app player can open, if there is one. */
+    val streamUrl: String? = null,
+    /** A YouTube video id, opened in the YouTube app since its streams cannot be played in-app. */
+    val youtubeId: String? = null,
 )

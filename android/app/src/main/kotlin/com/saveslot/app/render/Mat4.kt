@@ -139,3 +139,9 @@ internal fun easeOutBackSoft(t: Float): Float {
 
 internal fun easeInOut(t: Float): Float =
     if (t < 0.5f) 2f * t * t else 1f - (-2f * t + 2f) * (-2f * t + 2f) / 2f
+
+/** Smooth start and stop with a firmer middle than [easeInOut]: camera moves. */
+internal fun easeInOutCubic(t: Float): Float {
+    val x = t.coerceIn(0f, 1f)
+    return if (x < 0.5f) 4f * x * x * x else 1f - (-2f * x + 2f).let { it * it * it } / 2f
+}

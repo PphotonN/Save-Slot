@@ -77,7 +77,7 @@ class ModelGroup(
     /**
      * Interleaved vertex data as a primitive array.
      *
-     * The cartridge and slot together are ~35k vertices, so a `List<Float>` here would box a
+     * The cartridge and slot together are ~6.6k vertices (~53k floats), so a `List<Float>` here would box a
      * quarter of a million floats while parsing the asset — megabytes of short-lived garbage, and a
      * GC pause landing exactly when the first screen is loading. A `FloatArray` costs one
      * allocation and uploads to GL in a single bulk copy.
@@ -88,7 +88,7 @@ class ModelGroup(
 /**
  * Loads and caches the model asset.
  *
- * The file is ~290 KB of JSON, and both the slot stage and the card previews need it, so it is
+ * The file is ~430 KB of JSON, and both the slot stage and the card previews need it, so it is
  * parsed once off the main thread and shared.
  */
 class CartridgeModelLoader(private val context: Context) {
@@ -115,9 +115,32 @@ class CartridgeModelLoader(private val context: Context) {
  * The FBX export carries near-black plastic and dim gold, which read as flat grey on a phone
  * screen; these brighter values restore the intended look without re-exporting the asset.
  */
+/**
+ * Linear-space albedo per material. The shader works in linear light, so these are physical
+ * reflectances, not screen colours: warm mid-grey moulded plastic for the cartridge (the classic
+ * console grey), near-black glossy plastic for the console slot, and gold's own reflectance for
+ * the contacts, which are rendered as metal.
+ */
 internal fun materialColor(material: String, exported: List<Float>): FloatArray = when (material) {
-    "gold pin" -> floatArrayOf(0.88f, 0.75f, 0.32f)
-    "cartridge mat" -> floatArrayOf(0.52f, 0.56f, 0.63f)
-    "slot mat" -> floatArrayOf(0.46f, 0.50f, 0.57f)
+    "gold pin" -> floatArrayOf(1.0f, 0.766f, 0.336f)
+    "cartridge mat" -> floatArrayOf(0.15f, 0.147f, 0.143f)
+    "slot mat" -> floatArrayOf(0.016f, 0.017f, 0.021f)
     else -> FloatArray(3) { exported.getOrElse(it) { 0.8f } }
+}
+
+/** Gold contacts are pure metal; the export's 0.84 left them looking painted. */
+internal fun materialMetalness(material: String, exported: Float): Float = when (material) {
+    "gold pin" -> 1f
+    else -> exported
+}
+
+/**
+ * Surface finish: the console's slot is semi-gloss so the studio softbox slides across it, the
+ * cartridge is the satin of textured moulded plastic, and the contacts are polished.
+ */
+internal fun materialRoughness(material: String, exported: Float): Float = when (material) {
+    "gold pin" -> 0.28f
+    "cartridge mat" -> 0.5f
+    "slot mat" -> 0.3f
+    else -> exported
 }

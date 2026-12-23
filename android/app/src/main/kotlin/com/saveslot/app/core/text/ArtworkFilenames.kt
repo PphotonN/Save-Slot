@@ -71,6 +71,7 @@ object ArtworkFilenames {
         if (!isImage(name)) return false
         val decoded = decode(name)
         if (CHROME.containsMatchIn(decoded) || COVER_WORDS.containsMatchIn(decoded)) return false
+        if (!looksLikeArtworkFile(decoded)) return false
         if (!matcher.matchesTitle(decoded)) return false
         val low = normalizeLoose(decoded)
         val selectedHit = PlatformNames.aliases(platform).any { it.isNotEmpty() && low.contains(it) }
@@ -119,6 +120,7 @@ object ArtworkFilenames {
         if (!isImage(name)) return false
         val decoded = decode(name).lowercase()
         if (NON_COVER_ART.containsMatchIn(decoded) || matcher.installmentMismatch(decoded)) return false
+        if (!looksLikeArtworkFile(decoded)) return false
         if (!COVER_HINT.containsMatchIn(decoded) || !matcher.matchesTitle(decoded)) return false
         val low = normalizeLoose(decoded)
         val selectedHit = PlatformNames.aliases(platform).any { it.isNotEmpty() && low.contains(it) }
@@ -145,17 +147,34 @@ object ArtworkFilenames {
         return COVER_HINT.containsMatchIn(decoded)
     }
 
+    /**
+     * Photographs of things around a game rather than its artwork: shelves of boxes, merchandise,
+     * shows, file-format examples. Categories are full of them, and their names often carry the
+     * game's title and even a cover word ("game cases").
+     */
+    private val NOT_ARTWORK = Regex(
+        "(cases\\b|shelf|shelves|display|store|shop|booth|stand\\b|expo|convention|" +
+            "cosplay|merch|figure|statue|plush|photo|dsc|img[_ ]|example|metadata|diagram|chart|" +
+            "soundtrack|album|vinyl|wordmark|signature|autograph|ticket|poster|cabinet|arcade machine|" +
+            "console|controller|hardware|cartridge|museum|exhibit)",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun looksLikeArtworkFile(name: String): Boolean = !NOT_ARTWORK.containsMatchIn(decode(name))
+
     /** Commons category files whose names read like a cover. */
     fun looksLikeCategoryCover(name: String): Boolean =
         isImage(name) &&
-            Regex("(cover|box.?art|packshot|jacket|front cover|game cover|case)", RegexOption.IGNORE_CASE)
-                .containsMatchIn(name)
+            looksLikeArtworkFile(name) &&
+            Regex("(cover|box.?art|packshot|jacket|front cover|game cover|\\bcase\\b)", RegexOption.IGNORE_CASE)
+                .containsMatchIn(decode(name))
 
     /** Commons category files that are plausibly in-game imagery rather than packaging or promo. */
     fun looksLikeCategoryScreenshot(name: String): Boolean =
         isImage(name) &&
+            looksLikeArtworkFile(name) &&
             !Regex(
-                "(logo|icon|cover|box.?art|poster|packshot|jacket|rating|esrb|pegi|promotional art)",
+                "(logo|icon|cover|box.?art|poster|packshot|jacket|rating|esrb|pegi|promotional art|artwork|concept|render)",
                 RegexOption.IGNORE_CASE,
             ).containsMatchIn(name)
 

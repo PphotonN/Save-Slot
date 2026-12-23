@@ -1,5 +1,6 @@
 package com.saveslot.app.data.local
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -45,6 +46,12 @@ data class CollectionEntryEntity(
     val rating: Double?,
     val addedAt: Long,
     val updatedAt: Long,
+    /**
+     * False for a game the user keeps notes on but has not collected (or has removed). The row
+     * stays because notes hang off it, and removing a game from the collection must not take the
+     * user's notes with it. Added in schema version 2; existing rows were all collected.
+     */
+    @ColumnInfo(defaultValue = "1") val inCollection: Boolean = true,
 )
 
 @Entity(

@@ -1,6 +1,7 @@
 package com.saveslot.app.data.local
 
 import android.content.Context
+import androidx.room.AutoMigration
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
@@ -14,8 +15,12 @@ import androidx.room.RoomDatabase
         NoteEntity::class,
         TaxonomyTermEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = true,
+    autoMigrations = [
+        // 2: collection_entries.inCollection, so notes outlive removal from the collection.
+        AutoMigration(from = 1, to = 2),
+    ],
 )
 abstract class SaveSlotDatabase : RoomDatabase() {
 
@@ -30,7 +35,7 @@ abstract class SaveSlotDatabase : RoomDatabase() {
     abstract fun taxonomyDao(): TaxonomyDao
 
     companion object {
-        private const val NAME = "save-slot.db"
+        const val NAME = "save-slot.db"
 
         fun build(context: Context): SaveSlotDatabase =
             Room.databaseBuilder(context, SaveSlotDatabase::class.java, NAME)

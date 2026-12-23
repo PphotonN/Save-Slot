@@ -141,4 +141,17 @@ class ArtworkFilenamesTest {
             ),
         )
     }
+
+    @Test
+    fun `photos of boxes on a shelf are not covers`() {
+        assertFalse(ArtworkFilenames.looksLikeCategoryCover("File:Final Fantasy VII-IX game cases 1.JPG"))
+        assertTrue(ArtworkFilenames.looksLikeCategoryCover("File:Final Fantasy IX cover.jpg"))
+    }
+
+    @Test
+    fun `file format examples and wordmarks are not screenshots`() {
+        assertFalse(ArtworkFilenames.looksLikeCategoryScreenshot("File:APEv2 metadata example screenshot.webp"))
+        assertFalse(ArtworkFilenames.looksLikeCategoryScreenshot("File:Final Fantasy IX wordmark.png"))
+        assertTrue(ArtworkFilenames.looksLikeCategoryScreenshot("File:Ff9 screenshot bossbattle.png"))
+    }
 }

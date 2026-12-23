@@ -1,5 +1,10 @@
 package com.saveslot.app.ui.screens
 
+import com.saveslot.app.ui.components.ScreenTitle
+import com.saveslot.app.ui.components.ConfirmDeleteNoteDialog
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -51,10 +56,11 @@ fun NotesScreen(
     ) {
 
         item(key = "heading") {
-            SectionHeading(
+            ScreenTitle(
                 eyebrow = "ОСОБИСТИЙ ЖУРНАЛ",
                 title = "Нотатки",
-                modifier = Modifier.padding(horizontal = 16.dp),
+                subtitle = notes.size.takeIf { it > 0 }?.let { "$it ${notesWord(it)} про ігри" },
+                modifier = Modifier.padding(horizontal = 20.dp),
             )
         }
 
@@ -69,10 +75,20 @@ fun NotesScreen(
             }
         } else {
             items(notes, key = { it.note.id }) { entry ->
+                var confirming by remember(entry.note.id) { mutableStateOf(false) }
+                if (confirming) {
+                    ConfirmDeleteNoteDialog(
+                        onConfirm = {
+                            confirming = false
+                            viewModel.deleteNote(entry.note.id)
+                        },
+                        onDismiss = { confirming = false },
+                    )
+                }
                 NoteCard(
                     entry = entry,
                     onClick = { onGameClick(entry.game) },
-                    onDelete = { viewModel.deleteNote(entry.note.id) },
+                    onDelete = { confirming = true },
                     modifier = Modifier.padding(horizontal = 16.dp),
                 )
             }
@@ -146,4 +162,16 @@ internal fun NoteType.displayName(): String = when (this) {
     NoteType.Technical -> "ТЕХНІЧНА"
     NoteType.Translation -> "ПЕРЕКЛАД / МОД"
     NoteType.CopyCondition -> "СТАН КОПІЇ"
+}
+
+/** 1 нотатка, 2–4 нотатки, 5+ нотаток (11–14: нотаток). */
+private fun notesWord(count: Int): String {
+    val lastTwo = count % 100
+    val last = count % 10
+    return when {
+        lastTwo in 11..14 -> "нотаток"
+        last == 1 -> "нотатка"
+        last in 2..4 -> "нотатки"
+        else -> "нотаток"
+    }
 }

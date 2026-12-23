@@ -1,5 +1,6 @@
 package com.saveslot.app.domain.discover
 
+import com.saveslot.app.core.coroutines.suspendRunCatching
 import com.saveslot.app.data.repository.GameRepository
 import com.saveslot.app.data.repository.TaxonomyRepository
 import com.saveslot.app.domain.model.Game
@@ -43,9 +44,14 @@ class DiscoverSession(
      * Fetches the next batch of games.
      *
      * @param targetCount how many new games to add before returning.
+     * @param onFound called with each group of new games as soon as it is found, so the rail can
+     *   show the first cartridges while the rest of the batch is still being looked up.
      * @return newly found games, which may be fewer than [targetCount] when even the cache is dry.
      */
-    suspend fun loadMore(targetCount: Int): List<Game> {
+    suspend fun loadMore(
+        targetCount: Int,
+        onFound: suspend (List<Game>) -> Unit = {},
+    ): List<Game> {
         val found = mutableListOf<Game>()
         var attempts = 0
         val maxAttempts = targetCount * ATTEMPTS_PER_TARGET
@@ -58,7 +64,7 @@ class DiscoverSession(
             val batches = coroutineScope {
                 batchTitles.map { title ->
                     async {
-                        runCatching {
+                        suspendRunCatching {
                             gameRepository.search(
                                 query = title,
                                 limit = 3,
@@ -70,17 +76,27 @@ class DiscoverSession(
                 }.awaitAll()
             }
 
+            val fresh = mutableListOf<Game>()
             for (results in batches) {
+                if (found.size + fresh.size >= targetCount) break
                 // One game per seed title keeps the rail varied instead of showing three
                 // near-identical entries for the same franchise.
                 val game = results.firstOrNull { it.id !in seenIds } ?: continue
                 seenIds += game.id
-                found += game
+                fresh += game
+            }
+            if (fresh.isNotEmpty()) {
+                found += fresh
+                onFound(fresh)
             }
         }
 
         if (found.size < targetCount) {
-            found += fillFromCache(targetCount - found.size)
+            val cached = fillFromCache(targetCount - found.size)
+            if (cached.isNotEmpty()) {
+                found += cached
+                onFound(cached)
+            }
         }
 
         taxonomyRepository.learnFrom(found)

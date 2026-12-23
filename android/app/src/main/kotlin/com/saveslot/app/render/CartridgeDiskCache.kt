@@ -113,7 +113,7 @@ class CartridgeDiskCache(
          * Cached images from an older version become unreachable rather than wrong.
          */
         // 2: re-framed so the cartridge is no longer clipped at the top.
-        const val RENDER_VERSION = 2
+        const val RENDER_VERSION = 13
 
         /** ~90 cartridges at typical compressed size; a few hundred KB of headroom per screen. */
         const val DEFAULT_MAX_BYTES = 32L * 1024 * 1024

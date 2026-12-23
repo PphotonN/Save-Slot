@@ -1,10 +1,12 @@
 package com.saveslot.app.ui.viewmodel
 
+import com.saveslot.app.core.coroutines.suspendRunCatching
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.saveslot.app.core.text.PlatformNames
 import com.saveslot.app.core.text.normalizeLoose
 import com.saveslot.app.data.repository.GameRepository
+import com.saveslot.app.data.local.SearchHistory
 import com.saveslot.app.data.repository.TaxonomyRepository
 import com.saveslot.app.domain.model.Game
 import com.saveslot.app.domain.model.SearchFilters
@@ -53,7 +55,21 @@ data class SearchUiState(
 class SearchViewModel(
     private val gameRepository: GameRepository,
     private val taxonomyRepository: TaxonomyRepository,
+    private val searchHistory: SearchHistory,
 ) : ViewModel() {
+
+    val recentQueries: StateFlow<List<String>> = searchHistory.queries
+
+    /** The current query led somewhere (a game was opened): worth offering again. */
+    fun rememberQuery() = searchHistory.remember(_uiState.value.query)
+
+    fun clearHistory() = searchHistory.clear()
+
+    /** Runs a recent search again. */
+    fun searchFor(query: String) {
+        onQueryChange(query)
+        onQuerySubmit()
+    }
 
     private val _uiState = MutableStateFlow(SearchUiState())
     val uiState: StateFlow<SearchUiState> = _uiState.asStateFlow()
@@ -116,18 +132,14 @@ class SearchViewModel(
     fun onQueryChange(query: String) {
         _uiState.update { it.copy(query = query) }
         queryInput.value = query.trim()
-        if (query.isBlank() && !_uiState.value.filters.isActive) {
-            viewModelScope.launch { resultMutex.withLock { rawResults = emptyList() } }
-            _uiState.update {
-                it.copy(results = emptyList(), status = "Введи назву гри або обери фільтри.")
-            }
-        }
+        if (query.isBlank() && !_uiState.value.filters.isActive) clearResults()
     }
 
     /** Enter on the keyboard searches at once rather than waiting out the debounce. */
     fun onQuerySubmit() {
         val query = _uiState.value.query.trim()
         if (query.isBlank() && !_uiState.value.filters.isActive) return
+        searchHistory.remember(query)
         viewModelScope.launch { runSearch(query, _uiState.value.filters) }
     }
 
@@ -152,7 +164,31 @@ class SearchViewModel(
     fun resetFilters() {
         _uiState.update { it.copy(filters = SearchFilters(), sortOrder = SortOrder.Relevance) }
         filterInput.value = SearchFilters()
-        viewModelScope.launch { applyFilterAndSort() }
+        if (_uiState.value.query.isBlank()) {
+            // The results on screen came from a filter-only search; with no filters and no query
+            // there is nothing left that they answer.
+            clearResults()
+        } else {
+            viewModelScope.launch { applyFilterAndSort() }
+        }
+    }
+
+    /**
+     * Empties the result list and stops whatever search is still running, so an in-flight answer
+     * to the previous query cannot repopulate a cleared screen.
+     */
+    private fun clearResults() {
+        searchJob?.cancel()
+        searchJob = null
+        searchToken++
+        viewModelScope.launch { resultMutex.withLock { rawResults = emptyList() } }
+        _uiState.update {
+            it.copy(
+                isLoading = false,
+                results = emptyList(),
+                status = "Введи назву гри або обери фільтри.",
+            )
+        }
     }
 
     private suspend fun runSearch(query: String, filters: SearchFilters) {
@@ -162,7 +198,7 @@ class SearchViewModel(
             it.copy(isLoading = true, status = "Шукаю ігри за запитом і вибраними фільтрами…")
         }
         searchJob = viewModelScope.launch {
-            val games = runCatching { fetch(query, filters) }.getOrElse { error ->
+            val games = suspendRunCatching { fetch(query, filters) }.getOrElse { error ->
                 if (token != searchToken) return@launch
                 _uiState.update {
                     it.copy(
@@ -174,11 +210,17 @@ class SearchViewModel(
                 return@launch
             }
             if (token != searchToken) return@launch
-            rawResults = games
+            // A platform filter also says which release the user is browsing: artwork for these
+            // results is resolved for that platform, not each game's primary one, so a GBA search
+            // shows GBA boxes rather than the PC release's cover.
+            val viewed = games.map { it.viewedOn(filters.platform) }
+            resultMutex.withLock { rawResults = viewed }
             taxonomyRepository.learnFrom(games)
             _uiState.update { it.copy(isLoading = false) }
             applyFilterAndSort()
-            games.forEach { resolveArtwork(it) }
+            // Children of this search's job, so the next search cancels the previous one's artwork
+            // lookups instead of leaving them to compete for the network.
+            viewed.forEach { resolveArtwork(it) }
         }
     }
 
@@ -208,7 +250,7 @@ class SearchViewModel(
         }.distinct().take(MAX_SUPPLEMENTAL_QUERIES)
 
         for (supplement in supplements) {
-            pools += runCatching {
+            pools += suspendRunCatching {
                 gameRepository.search(supplement, limit = 12, useCache = true, lightweight = true)
             }.getOrDefault(emptyList())
         }
@@ -223,9 +265,9 @@ class SearchViewModel(
      * coalesced through [artworkRefreshes] instead of re-filtering and re-sorting per cover — with
      * 28 results that was 28 passes over the list on the main thread.
      */
-    private fun resolveArtwork(game: Game) {
-        viewModelScope.launch {
-            val resolved = runCatching { gameRepository.resolveMedia(game) }.getOrNull() ?: return@launch
+    private fun kotlinx.coroutines.CoroutineScope.resolveArtwork(game: Game) {
+        launch {
+            val resolved = suspendRunCatching { gameRepository.resolveMedia(game) }.getOrNull() ?: return@launch
             resultMutex.withLock {
                 rawResults = rawResults.map { if (it.id == resolved.id) resolved else it }
             }
@@ -242,7 +284,9 @@ class SearchViewModel(
             var filtered = snapshot
 
             if (filters.platform.isNotEmpty()) {
-                filtered = filtered.filter { PlatformNames.listsMatch(it.platforms, filters.platform) }
+                filtered = filtered
+                    .filter { PlatformNames.listsMatch(it.platforms, filters.platform) }
+                    .map { it.viewedOn(filters.platform) }
             }
             if (filters.genre.isNotEmpty()) {
                 val target = normalizeLoose(filters.genre)
@@ -278,6 +322,14 @@ class SearchViewModel(
                 },
             )
         }
+    }
+
+    /** This game seen as its release on [platformFilter], when it has one. */
+    private fun Game.viewedOn(platformFilter: String): Game {
+        if (platformFilter.isEmpty()) return this
+        val release = platforms.firstOrNull { PlatformNames.listsMatch(listOf(it), platformFilter) }
+            ?: return this
+        return if (release == selectedPlatform) this else copy(selectedPlatform = release)
     }
 
     private companion object {

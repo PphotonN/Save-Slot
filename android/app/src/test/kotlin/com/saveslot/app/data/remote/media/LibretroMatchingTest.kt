@@ -1,162 +1,88 @@
 package com.saveslot.app.data.remote.media
 
-import com.saveslot.app.core.text.titleMatcherOf
+import com.saveslot.app.data.remote.media.LibretroIndex.Companion.BOX_ART
+import com.saveslot.app.data.remote.media.LibretroIndex.Companion.SNAP
+import com.saveslot.app.data.remote.media.LibretroIndex.Companion.archiveKey
 import com.saveslot.app.domain.model.Game
+import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
+/** Runs against the index the app ships, so a bad rebuild of it fails here too. */
 class LibretroMatchingTest {
 
-    private fun game(
-        title: String,
-        original: String = title,
-        platforms: List<String> = listOf("Nintendo 64"),
-        year: Int? = null,
-    ) = Game(id = "Q1", title = title, originalTitle = original, platforms = platforms, year = year)
+    private val index = LibretroIndex { File("src/main/assets/libretro-index.bin").inputStream() }
+    private val gba = index.system("Nintendo - Game Boy Advance")!!
 
-    private fun matcherFor(game: Game) = titleMatcherOf(
-        title = game.title,
-        originalTitle = game.originalTitle,
-        aliases = game.aliases,
-        year = game.year,
-        activePlatform = game.activePlatform,
-    )
+    private fun box(vararg titles: String) = gba.find(titles.toList(), BOX_ART).firstOrNull()?.name
 
     @Test
-    fun `region and revision tags are stripped before comparison`() {
+    fun `spellings of one name share a key`() {
+        assertEquals(archiveKey("The Sims 2"), archiveKey("Sims 2, The (USA, Europe) (En,Fr)"))
         assertEquals(
-            "super mario 64",
-            LibretroProvider.normalizeArchiveName("Named_Boxarts/Super Mario 64 (USA).png"),
+            archiveKey("The Legend of Spyro: A New Beginning"),
+            archiveKey("Legend of Spyro, The - A New Beginning (USA)"),
         )
-        assertEquals(
-            "chrono trigger",
-            LibretroProvider.normalizeArchiveName("Named_Snaps/Chrono%20Trigger%20(USA)%20(Rev%201).png"),
-        )
+        assertEquals(archiveKey("Pokémon Ruby"), archiveKey("Pokemon Ruby (USA)"))
+        assertEquals(archiveKey("Final Fantasy IV"), archiveKey("Final Fantasy 4"))
+        assertTrue(archiveKey("Mega Man 2") != archiveKey("Mega Man 3"))
+        assertTrue(archiveKey("Banjo-Kazooie") != archiveKey("Banjo-Tooie"))
     }
 
     @Test
-    fun `a mid-string inverted article normalises to plain tokens`() {
-        // The comma is dropped, leaving the same token set as "The Legend of Zelda Ocarina of Time",
-        // which is what token-overlap scoring needs; word order is not significant to it.
-        assertEquals(
-            "legend of zelda the ocarina of time",
-            LibretroProvider.normalizeArchiveName("Legend of Zelda, The - Ocarina of Time (USA).png"),
-        )
+    fun `games that showed another system's cover find their GBA box`() {
+        assertEquals("Shrek 2 (USA, Europe)", box("Shrek 2"))
+        assertEquals("Cars (USA, Europe)", box("Cars"))
+        assertEquals("Doom (USA, Europe)", box("Doom"))
+        assertEquals("Classic NES Series - Excitebike (USA, Europe)", box("Excitebike"))
+        assertEquals("Classic NES Series - Pac-Man (USA, Europe)", box("Pac-Man"))
+        assertEquals("Classic NES Series - Zelda II - The Adventure of Link (USA, Europe)", box("Zelda II: The Adventure of Link"))
+        assertEquals("Donkey Kong Country 3 (USA)", box("Donkey Kong Country 3: Dixie Kong's Double Trouble!"))
+        assertNotNull(box("The Sims 2"))
+        assertNotNull(box("Need for Speed: Carbon"))
     }
 
     @Test
-    fun `a trailing inverted article is un-inverted`() {
-        assertEquals(
-            "shining force the",
-            LibretroProvider.normalizeArchiveName("Shining Force, The (USA).png"),
-        )
+    fun `an alias with a number does not hide the right box`() {
+        assertTrue(box("Fire Emblem: The Blazing Blade", "Fire Emblem 7", "Fire Emblem")!!.startsWith("Fire Emblem ("))
     }
 
     @Test
-    fun `an exact archive filename scores at the top`() {
-        val subject = game("Super Mario 64")
-        val score = LibretroProvider.matchScore(
-            "Named_Boxarts/Super Mario 64 (USA).png",
-            subject,
-            matcherFor(subject),
-        )
-        assertTrue("score was $score", score >= 200.0)
+    fun `an ambiguous or different game gets no box rather than a wrong one`() {
+        assertNull(box("Pirates of the Caribbean"))
+        assertNull(box("Castlevania: Symphony of the Night"))
+        assertNull(box("Shrek 5"))
     }
 
     @Test
-    fun `an inverted-article filename still matches the plain title`() {
-        val subject = game("The Legend of Zelda: Ocarina of Time")
-        val score = LibretroProvider.matchScore(
-            "Named_Boxarts/Legend of Zelda, The - Ocarina of Time (USA).png",
-            subject,
-            matcherFor(subject),
-        )
-        assertTrue("score was $score", score >= 82.0)
+    fun `western first prints come before Japanese ones`() {
+        assertEquals("Final Fantasy IV Advance (USA)", box("Final Fantasy IV Advance"))
+        assertEquals("Final Fantasy IV Advance (USA)", box("Final Fantasy IV"))
     }
 
     @Test
-    fun `a sequel's artwork does not match the original`() {
-        val subject = game("Banjo-Kazooie")
-        val score = LibretroProvider.matchScore(
-            "Named_Boxarts/Banjo-Tooie (USA).png",
-            subject,
-            matcherFor(subject),
-        )
-        assertTrue("score was $score", score < 82.0)
+    fun `other systems and folders are read from the same index`() {
+        val snes = index.system("Nintendo - Super Nintendo Entertainment System")!!
+        assertTrue(snes.find(listOf("Chrono Trigger"), BOX_ART).first().name.startsWith("Chrono Trigger (USA"))
+        assertTrue(snes.find(listOf("Chrono Trigger"), SNAP).isNotEmpty())
+        assertNull(index.system("Nintendo - Game Boy Advanc"))
     }
 
     @Test
-    fun `a numbered sequel does not match a differently numbered title`() {
-        val subject = game("Mega Man 2", platforms = listOf("Nintendo Entertainment System"))
-        val score = LibretroProvider.matchScore(
-            "Named_Boxarts/Mega Man 3 (USA).png",
-            subject,
-            matcherFor(subject),
-        )
-        assertEquals(0.0, score, 0.0)
-    }
-
-    @Test
-    fun `filename candidates cover punctuation and article conventions`() {
-        val candidates = LibretroProvider.titleCandidates(game("The Legend of Zelda: Ocarina of Time"))
-        // The spelling the archive actually uses: article inverted, subtitle after " - ".
-        assertTrue(candidates.contains("Legend of Zelda, The - Ocarina of Time"))
-        assertTrue(candidates.contains("The Legend of Zelda - Ocarina of Time"))
-        assertTrue(candidates.any { it.endsWith("(USA)") })
-        // Colons are illegal in the archive's filenames, so no candidate may contain one.
-        assertTrue(candidates.none { it.contains(':') })
-    }
-
-    @Test
-    fun `the article moves before the subtitle, not to the very end`() {
-        val forms = LibretroProvider.invertedArticleForms("The Legend of Zelda: Ocarina of Time")
-        assertTrue(forms.contains("Legend of Zelda, The - Ocarina of Time"))
-    }
-
-    @Test
-    fun `a title with no article produces no inverted form`() {
-        assertTrue(LibretroProvider.invertedArticleForms("Chrono Trigger").isEmpty())
-    }
-
-    @Test
-    fun `a title with no subtitle inverts the whole string`() {
-        val forms = LibretroProvider.invertedArticleForms("The Last Guardian")
-        assertTrue(forms.contains("Last Guardian, The"))
-    }
-
-    @Test
-    fun `candidates are capped so a lookup cannot fan out unboundedly`() {
-        val candidates = LibretroProvider.titleCandidates(
-            game("A Very Long Title: With Subtitle & Ampersand").copy(
-                aliases = List(20) { "Alias Number $it" },
-            ),
-        )
-        assertTrue("was ${candidates.size}", candidates.size <= 48)
+    fun `titles include aliases and image urls are encoded`() {
+        val game = Game(id = "Q1", title = "Гра", originalTitle = "Game (video game)", aliases = listOf("G"), platforms = emptyList())
+        assertEquals(listOf("Game", "Гра", "G"), LibretroProvider.titlesOf(game))
+        val url = LibretroProvider.imageUrl("Sony - PlayStation", "Named_Boxarts", "Vagrant Story (USA)")
+        assertTrue(url, url.startsWith("https://raw.githubusercontent.com/libretro-thumbnails/Sony_-_PlayStation/master/Named_Boxarts/Vagrant%20Story"))
+        assertTrue(' ' !in url)
     }
 
     @Test
     fun `platform keys ignore vendor prefixes`() {
         assertEquals("playstation 2", LibretroProvider.normalizePlatformKey("Sony PlayStation 2"))
         assertEquals("xbox 360", LibretroProvider.normalizePlatformKey("Microsoft Xbox 360"))
-    }
-
-    @Test
-    fun `repository slugs use underscores`() {
-        assertEquals(
-            "Nintendo_-_Nintendo_64",
-            LibretroProvider.repoSlug("Nintendo - Nintendo 64"),
-        )
-    }
-
-    @Test
-    fun `thumbnail urls cover both mirrors`() {
-        val urls = LibretroProvider.thumbnailUrls("Sony - PlayStation", "Named_Boxarts", "Vagrant Story")
-        assertEquals(2, urls.size)
-        assertTrue(urls[0].startsWith("https://thumbnails.libretro.com/"))
-        assertTrue(urls[1].startsWith("https://raw.githubusercontent.com/libretro-thumbnails/"))
-        assertTrue(urls.all { it.endsWith(".png") })
-        // Spaces have to be percent-encoded or the CDN 404s.
-        assertTrue(urls.none { it.contains(" ") })
     }
 }

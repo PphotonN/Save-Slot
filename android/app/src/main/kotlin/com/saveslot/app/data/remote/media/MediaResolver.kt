@@ -23,8 +23,7 @@ class MediaResolver(
 
     /** Box art sources, grouped into tiers that run in order. */
     class BoxArtProviders(
-        val libretroGuess: BoxArtProvider,
-        val libretroIndex: BoxArtProvider,
+        val libretro: BoxArtProvider,
         val steam: BoxArtProvider,
         val gog: BoxArtProvider,
         val vndb: BoxArtProvider,
@@ -32,14 +31,12 @@ class MediaResolver(
         val wikidataEntity: BoxArtProvider,
         val wikipediaUk: BoxArtProvider,
         val wikipediaEn: BoxArtProvider,
+        val wikipediaOther: BoxArtProvider,
         val wikipediaArticle: BoxArtProvider,
-        val commonsCategory: BoxArtProvider,
-        val commonsSearch: BoxArtProvider,
     )
 
     class ScreenshotProviders(
-        val libretroGuess: ScreenshotProvider,
-        val libretroIndex: ScreenshotProvider,
+        val libretro: ScreenshotProvider,
         val steam: ScreenshotProvider,
         val gog: ScreenshotProvider,
         val vndb: ScreenshotProvider,
@@ -50,15 +47,18 @@ class MediaResolver(
     )
 
     private val boxArtTiers: List<List<BoxArtProvider>> = listOf(
-        // Fast and release-accurate: the ROM archive, the storefront, and the image already on hand.
+        // The console archive, alone and first. It knows the exact box for this system, so on a
+        // console it must not race the encyclopaedia's image (often another system's release:
+        // the SNES box on a GBA port). Only systems Libretro covers take part, so PC games
+        // skip straight to the storefronts.
+        listOf(boxArtProviders.libretro),
+        // Fast and release-accurate for PC: the storefront, and the image already on hand.
         listOf(
-            boxArtProviders.libretroGuess,
             boxArtProviders.steam,
             boxArtProviders.wikidataEntity,
         ),
         // Slower but still release-specific.
         listOf(
-            boxArtProviders.libretroIndex,
             boxArtProviders.gog,
             boxArtProviders.pcGamingWiki,
             boxArtProviders.vndb,
@@ -67,30 +67,39 @@ class MediaResolver(
         listOf(
             boxArtProviders.wikipediaUk,
             boxArtProviders.wikipediaEn,
+            boxArtProviders.wikipediaOther,
         ),
-        // Broad search across free-media archives.
-        listOf(
-            boxArtProviders.commonsCategory,
-            boxArtProviders.commonsSearch,
-            boxArtProviders.wikipediaArticle,
-        ),
+        // Cover images an article embeds, named as covers by the editors.
+        //
+        // Commons search and category browsing are deliberately not box art sources: Commons
+        // holds almost no covers of commercial games (they are not free), so what those searches
+        // return under a game's name is photos around it: arcade cabinets, shelves of boxes,
+        // consoles, people at shows. A generated label is better than someone else's photo.
+        listOf(boxArtProviders.wikipediaArticle),
     )
 
     private val screenshotProviderOrder: List<ScreenshotProvider> = listOf(
-        screenshotProviders.libretroGuess,
+        screenshotProviders.libretro,
         screenshotProviders.steam,
         screenshotProviders.gog,
         screenshotProviders.vndb,
+        // Images an article embeds are chosen by its editors for this game: more reliable than
+        // what a Commons search or category turns up, so they come first among the wiki sources.
+        screenshotProviders.wikipediaEn,
+        screenshotProviders.wikipediaUk,
         screenshotProviders.commonsCategory,
         screenshotProviders.commonsSearch,
-        screenshotProviders.wikipediaUk,
-        screenshotProviders.wikipediaEn,
-        screenshotProviders.libretroIndex,
     )
 
-    suspend fun resolveBoxArt(game: Game, platform: String): MediaResult<String>? {
+    /**
+     * @param patient the game page, where the user is waiting on this one game: sources get
+     *   [PATIENT_TIMEOUT_SCALE]× longer than in a rail, so a slow mobile network still gets the
+     *   right cover rather than a cached "none found".
+     */
+    suspend fun resolveBoxArt(game: Game, platform: String, patient: Boolean = false): MediaResult<String>? {
+        val scale = if (patient) PATIENT_TIMEOUT_SCALE else 1f
         for (candidate in platformCandidates(game, platform)) {
-            val result = chain.firstBoxArt(boxArtTiers, game, candidate)
+            val result = chain.firstBoxArt(boxArtTiers, game, candidate, timeoutScale = scale)
             if (result != null) {
                 // Note when the artwork actually belongs to a different release of the game.
                 val source = if (candidate != platform) "${result.source}@$candidate" else result.source
@@ -124,5 +133,9 @@ class MediaResolver(
         return (listOf(platform, primary) + game.platforms)
             .filter { it.isNotEmpty() }
             .distinct()
+    }
+
+    private companion object {
+        const val PATIENT_TIMEOUT_SCALE = 1.75f
     }
 }

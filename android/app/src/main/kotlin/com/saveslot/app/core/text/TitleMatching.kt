@@ -101,6 +101,36 @@ class TitleMatcher(
         return best
     }
 
+    /**
+     * Whether a storefront product name (Steam, GOG) is this game's own listing.
+     *
+     * Stores list every game whose name merely *starts* with the query, so containment is not
+     * evidence: "Silent Hill f" and "Silent Hill: Origins" both contain "Silent Hill" yet are other
+     * games, and taking them put the wrong box art on the original. A product matches only when it
+     * names one of this game's titles in full and anything extra is an edition marker
+     * ("Remastered", "Definitive Edition", "GOTY").
+     *
+     * @return 2 for an exact name, 1 for the title plus edition words, 0 for no match.
+     */
+    fun storefrontMatch(candidate: String): Int {
+        val normalized = storefrontNormalize(candidate)
+        if (normalized.isEmpty() || installmentMismatch(normalized)) return 0
+        val candidateTokens = normalized.split(' ').filter { it.isNotEmpty() }
+        var best = 0
+        for (variant in titleVariants) {
+            val title = storefrontNormalize(variant)
+            if (title.isEmpty()) continue
+            if (normalized == title) return 2
+            val titleTokens = title.split(' ').filter { it.isNotEmpty() }
+            val missing = titleTokens.filter { it !in candidateTokens && it !in OPTIONAL_WORDS }
+            val extra = candidateTokens.filter { it !in titleTokens }
+            if (missing.isEmpty() && extra.all { it in EDITION_WORDS || it in ignoredNumbers }) {
+                best = maxOf(best, 1)
+            }
+        }
+        return best
+    }
+
     /** A [score] at or above this threshold is treated as "this file is about this game". */
     fun matchesTitle(candidate: String): Boolean = score(candidate) >= TITLE_MATCH_THRESHOLD
 
@@ -118,6 +148,22 @@ class TitleMatcher(
         )
 
         private val STOP_WORDS = setOf("the", "and", "from", "with", "game", "video")
+
+        /** Words a store adds to a game's own name without it becoming another game. */
+        private val EDITION_WORDS = setOf(
+            "remastered", "remaster", "definitive", "enhanced", "edition", "complete", "deluxe",
+            "ultimate", "goty", "game", "of", "the", "year", "directors", "director", "cut", "hd",
+            "classic", "gold", "special", "anniversary", "redux", "legacy", "standard", "digital",
+            "premium", "extended", "final", "royal", "collectors", "collector", "s",
+        )
+
+        /** Title words a store listing may legitimately drop ("The Witcher" vs "Witcher"). */
+        private val OPTIONAL_WORDS = setOf("the", "a", "an")
+
+        private val STOREFRONT_NOISE = Regex("[™®©'’`\"!?]")
+
+        fun storefrontNormalize(value: String): String =
+            normalizeLoose(value.replace(STOREFRONT_NOISE, "").replace("&", " and "))
 
         /**
          * Numbers that could denote a sequel. Values in 70..99 are dropped because two-digit

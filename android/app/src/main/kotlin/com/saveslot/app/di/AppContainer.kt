@@ -6,18 +6,16 @@ import com.saveslot.app.data.local.GameSerializer
 import com.saveslot.app.data.local.SaveSlotDatabase
 import com.saveslot.app.data.remote.SourceStatusTracker
 import com.saveslot.app.data.remote.commons.CommonsDataSource
-import com.saveslot.app.data.remote.media.CommonsCategoryBoxArtProvider
+import com.saveslot.app.data.remote.media.WikipediaOtherLanguagesBoxArtProvider
 import com.saveslot.app.data.remote.media.CommonsCategoryScreenshotProvider
-import com.saveslot.app.data.remote.media.CommonsSearchBoxArtProvider
 import com.saveslot.app.data.remote.media.CommonsSearchScreenshotProvider
 import com.saveslot.app.data.remote.media.GogBoxArtProvider
 import com.saveslot.app.data.remote.media.GogProvider
 import com.saveslot.app.data.remote.media.GogScreenshotProvider
 import com.saveslot.app.data.remote.media.ImageProbe
-import com.saveslot.app.data.remote.media.LibretroGuessBoxArtProvider
-import com.saveslot.app.data.remote.media.LibretroGuessScreenshotProvider
-import com.saveslot.app.data.remote.media.LibretroIndexBoxArtProvider
-import com.saveslot.app.data.remote.media.LibretroIndexScreenshotProvider
+import com.saveslot.app.data.remote.media.LibretroBoxArtProvider
+import com.saveslot.app.data.remote.media.LibretroIndex
+import com.saveslot.app.data.remote.media.LibretroScreenshotProvider
 import com.saveslot.app.data.remote.media.LibretroProvider
 import com.saveslot.app.data.remote.media.MediaResolver
 import com.saveslot.app.data.remote.media.PcGamingWikiBoxArtProvider
@@ -38,7 +36,13 @@ import com.saveslot.app.data.repository.GameRepository
 import com.saveslot.app.data.repository.LibraryRepository
 import com.saveslot.app.data.repository.SettingsRepository
 import com.saveslot.app.data.repository.TaxonomyRepository
+import com.saveslot.app.data.repository.TrailerRepository
+import com.saveslot.app.core.translate.DescriptionTranslator
 import com.saveslot.app.render.CartridgeDiskCache
+import com.saveslot.app.data.local.ArtworkVault
+import com.saveslot.app.data.local.SearchHistory
+import com.saveslot.app.data.local.DiscoverSnapshot
+import com.saveslot.app.system.SlotSounds
 import com.saveslot.app.render.CartridgeModelLoader
 import com.saveslot.app.render.CartridgePreviewFactory
 import com.saveslot.app.system.HapticsController
@@ -59,6 +63,12 @@ class AppContainer(private val context: Context) {
 
     val hapticsController: HapticsController by lazy { HapticsController(context) }
 
+    val slotSounds: SlotSounds by lazy { SlotSounds(context) }
+
+    val searchHistory: SearchHistory by lazy { SearchHistory(context) }
+
+    val discoverSnapshot: DiscoverSnapshot by lazy { DiscoverSnapshot(context, gameSerializer) }
+
     val cartridgeModelLoader: CartridgeModelLoader by lazy { CartridgeModelLoader(context) }
 
     /**
@@ -71,6 +81,11 @@ class AppContainer(private val context: Context) {
             modelLoader = cartridgeModelLoader,
             diskCache = CartridgeDiskCache(directory = File(context.cacheDir, "cartridges")),
         )
+    }
+
+    /** Covers and screenshots of kept games, outside the evictable cache directory. */
+    val artworkVault: ArtworkVault by lazy {
+        ArtworkVault(directory = File(context.filesDir, "artwork-vault"), okHttp = { httpClient.okHttp })
     }
 
     private val database: SaveSlotDatabase by lazy { SaveSlotDatabase.build(context) }
@@ -90,7 +105,11 @@ class AppContainer(private val context: Context) {
     private val commons: CommonsDataSource by lazy { CommonsDataSource(httpClient) }
 
     private val libretro: LibretroProvider by lazy {
-        LibretroProvider(httpClient, imageProbe, sourceStatusTracker)
+        LibretroProvider(
+            LibretroIndex { context.assets.open("libretro-index.bin") },
+            imageProbe,
+            sourceStatusTracker,
+        )
     }
 
     private val steam: SteamProvider by lazy {
@@ -105,8 +124,7 @@ class AppContainer(private val context: Context) {
         MediaResolver(
             chain = ProviderChain(),
             boxArtProviders = MediaResolver.BoxArtProviders(
-                libretroGuess = LibretroGuessBoxArtProvider(libretro),
-                libretroIndex = LibretroIndexBoxArtProvider(libretro),
+                libretro = LibretroBoxArtProvider(libretro),
                 steam = SteamBoxArtProvider(steam),
                 gog = GogBoxArtProvider(gog),
                 vndb = VndbBoxArtProvider(vndb),
@@ -114,13 +132,11 @@ class AppContainer(private val context: Context) {
                 wikidataEntity = WikidataEntityBoxArtProvider(imageProbe),
                 wikipediaUk = WikipediaPageImageProvider(wikipedia, imageProbe, language = "uk"),
                 wikipediaEn = WikipediaPageImageProvider(wikipedia, imageProbe, language = "en"),
+                wikipediaOther = WikipediaOtherLanguagesBoxArtProvider(wikipedia, imageProbe),
                 wikipediaArticle = WikipediaArticleBoxArtProvider(wikipedia, imageProbe),
-                commonsCategory = CommonsCategoryBoxArtProvider(commons, sourceStatusTracker),
-                commonsSearch = CommonsSearchBoxArtProvider(commons, imageProbe, sourceStatusTracker),
             ),
             screenshotProviders = MediaResolver.ScreenshotProviders(
-                libretroGuess = LibretroGuessScreenshotProvider(libretro),
-                libretroIndex = LibretroIndexScreenshotProvider(libretro),
+                libretro = LibretroScreenshotProvider(libretro),
                 steam = SteamScreenshotProvider(steam),
                 gog = GogScreenshotProvider(gog),
                 vndb = VndbScreenshotProvider(vndb),
@@ -141,6 +157,7 @@ class AppContainer(private val context: Context) {
             queryCacheDao = database.queryCacheDao(),
             serializer = gameSerializer,
             statusTracker = sourceStatusTracker,
+            storeDescription = { game -> steam.description(game) },
         )
     }
 
@@ -151,6 +168,10 @@ class AppContainer(private val context: Context) {
             serializer = gameSerializer,
         )
     }
+
+    val trailerRepository: TrailerRepository by lazy { TrailerRepository(steam) }
+
+    val descriptionTranslator: DescriptionTranslator by lazy { DescriptionTranslator() }
 
     val taxonomyRepository: TaxonomyRepository by lazy {
         TaxonomyRepository(database.taxonomyDao())

@@ -1,5 +1,6 @@
 package com.saveslot.app.data.repository
 
+import com.saveslot.app.core.coroutines.suspendRunCatching
 import com.saveslot.app.core.net.asString
 import com.saveslot.app.core.net.get
 import com.saveslot.app.core.text.GameTitles
@@ -52,6 +53,8 @@ class GameRepository(
     private val serializer: GameSerializer,
     private val statusTracker: SourceStatusTracker,
     private val clock: Clock = Clock.System,
+    /** Store-page description (Steam), the last resort for games without a usable article. */
+    private val storeDescription: (suspend (Game) -> String?)? = null,
 ) {
 
     /** Guards against two screens resolving the same game's artwork at once. */
@@ -73,8 +76,38 @@ class GameRepository(
      *
      * @param lightweight trims the Wikipedia enrichment to a short extract, used for rails where
      *   the long description would never be read.
+     *
+     * Runs on a worker thread: matching, ranking and parsing are CPU work.
      */
     suspend fun search(
+        query: String,
+        limit: Int = 18,
+        useCache: Boolean = true,
+        lightweight: Boolean = false,
+    ): List<Game> =
+        withContext(Dispatchers.Default) { searchOnWorker(query = query, limit = limit, useCache = useCache, lightweight = lightweight) }
+
+    /** Runs on a worker thread: matching, ranking and parsing are CPU work, never for the main thread. */
+    suspend fun searchByFilters(filters: SearchFilters, limit: Int = 28): List<Game> =
+        withContext(Dispatchers.Default) { searchByFiltersOnWorker(filters = filters, limit = limit) }
+
+    /** Runs on a worker thread: matching, ranking and parsing are CPU work, never for the main thread. */
+    suspend fun resolveMedia(
+        game: Game,
+        platform: String = game.activePlatform,
+        includeScreenshots: Boolean = false,
+    ): Game =
+        withContext(Dispatchers.Default) { resolveMediaOnWorker(game = game, platform = platform, includeScreenshots = includeScreenshots) }
+
+    /** Runs on a worker thread: matching, ranking and parsing are CPU work, never for the main thread. */
+    suspend fun repairTitle(game: Game): Game =
+        withContext(Dispatchers.Default) { repairTitleOnWorker(game = game) }
+
+    /** Runs on a worker thread: matching, ranking and parsing are CPU work, never for the main thread. */
+    suspend fun loadFullDescription(game: Game): Game? =
+        withContext(Dispatchers.Default) { loadFullDescriptionOnWorker(game = game) }
+
+    private suspend fun searchOnWorker(
         query: String,
         limit: Int = 18,
         useCache: Boolean = true,
@@ -83,17 +116,34 @@ class GameRepository(
         val normalized = query.trim().lowercase()
         if (normalized.isEmpty()) return emptyList()
 
+        // The limit is part of the key: discovery looks seed titles up with a limit of 3, and
+        // reusing that entry made a full search for the same title return just those 3 games.
+        val queryKey = "$normalized#$limit"
         if (useCache) {
-            cachedResults(normalized, limit)?.let { return it }
+            cachedResults(queryKey, limit)?.let { return it }
         }
 
         statusTracker.set(DataSource.Wikidata, SourceStatus.Loading)
+        var fullTextRank: Map<String, Int> = emptyMap()
         val candidates = try {
             coroutineScope {
-                val uk = async { runCatching { wikidata.search(query, "uk", minOf(limit + 6, 30)) }.getOrDefault(emptyList()) }
-                val en = async { runCatching { wikidata.search(query, "en", minOf(limit + 6, 30)) }.getOrDefault(emptyList()) }
-                (uk.await() + en.await()).distinctBy { it.id }
+                val uk = async { suspendRunCatching { wikidata.search(query, "uk", minOf(limit + 6, 30)) } }
+                val en = async { suspendRunCatching { wikidata.search(query, "en", minOf(limit + 6, 30)) } }
+                val fullText = async { suspendRunCatching { wikidata.searchGames(query, FULL_TEXT_LIMIT) } }
+                val results = listOf(uk.await(), en.await(), fullText.await())
+                // One source failing is tolerated; all failing means Wikidata is unreachable,
+                // which must surface as an error rather than as "no games found".
+                if (results.all { it.isFailure }) throw results.first().exceptionOrNull()!!
+                val prefix = (results[0].getOrDefault(emptyList()) + results[1].getOrDefault(emptyList()))
+                    .distinctBy { it.id }
+                val text = results[2].getOrDefault(emptyList())
+                fullTextRank = text.withIndex().associate { (index, hit) -> hit.id to index }
+                // Interleaved, so the 50-entity hydration cap never cuts one source off entirely.
+                interleave(text, prefix).distinctBy { it.id }
             }.also { statusTracker.set(DataSource.Wikidata, SourceStatus.Online) }
+        } catch (cancellation: kotlinx.coroutines.CancellationException) {
+            // The caller moved on (a newer query, a closed screen); the source is not at fault.
+            throw cancellation
         } catch (error: Throwable) {
             statusTracker.set(DataSource.Wikidata, SourceStatus.Error)
             throw error
@@ -102,7 +152,7 @@ class GameRepository(
         val withFallback = if (candidates.size < MIN_CANDIDATES_BEFORE_FALLBACK) {
             val extra = coroutineScope {
                 listOf("uk", "en").map { language ->
-                    async { runCatching { wikipedia.searchGames(query, language) }.getOrDefault(emptyList()) }
+                    async { suspendRunCatching { wikipedia.searchGames(query, language) }.getOrDefault(emptyList()) }
                 }.awaitAll().flatten()
             }
             (candidates + extra).distinctBy { it.id }
@@ -111,26 +161,26 @@ class GameRepository(
         }
 
         val games = hydrate(withFallback, limit, lightweight)
-        val ranked = rankAndDedupe(games, query).take(limit)
+        val ranked = mergeWithCache(rankAndDedupe(games, query, fullTextRank).take(limit))
         cacheGames(ranked)
-        rememberQuery(normalized, ranked)
+        rememberQuery(queryKey, ranked)
         return ranked
     }
 
     /** Filter-only browsing, via SPARQL, for when the user picks a platform/genre with no query. */
-    suspend fun searchByFilters(filters: SearchFilters, limit: Int = 28): List<Game> {
+    private suspend fun searchByFiltersOnWorker(filters: SearchFilters, limit: Int = 28): List<Game> {
         val normalized = filters.normalized()
         val (platformId, genreId) = coroutineScope {
             val platform = async {
                 normalized.platform.takeIf { it.isNotEmpty() }?.let {
-                    runCatching {
+                    suspendRunCatching {
                         wikidata.resolveFilterEntityId(it, WikidataDataSource.FilterKind.Platform)
                     }.getOrNull()
                 }
             }
             val genre = async {
                 normalized.genre.takeIf { it.isNotEmpty() }?.let {
-                    runCatching {
+                    suspendRunCatching {
                         wikidata.resolveFilterEntityId(it, WikidataDataSource.FilterKind.Genre)
                     }.getOrNull()
                 }
@@ -151,7 +201,7 @@ class GameRepository(
         }
 
         val hits = ids.map { WikidataHit(id = it, label = null, description = null) }
-        val games = hydrate(hits, limit, lightweight = true)
+        val games = mergeWithCache(hydrate(hits, limit, lightweight = true))
         cacheGames(games)
         return games
     }
@@ -242,7 +292,7 @@ class GameRepository(
      * @param includeScreenshots screenshots cost several more requests, so rails skip them and only
      *   the detail screen asks for them.
      */
-    suspend fun resolveMedia(
+    private suspend fun resolveMediaOnWorker(
         game: Game,
         platform: String = game.activePlatform,
         includeScreenshots: Boolean = false,
@@ -259,7 +309,9 @@ class GameRepository(
                 (record.boxArtCheckedAt == 0L || now - record.boxArtCheckedAt > NEGATIVE_RETRY_MILLIS)
             if (!record.boxArtResolved || retryBoxArt) {
                 val resolved = mediaPermits.withPermit {
-                    runCatching { mediaResolver.resolveBoxArt(game, platform) }.getOrNull()
+                    suspendRunCatching {
+                        mediaResolver.resolveBoxArt(game, platform, patient = includeScreenshots)
+                    }.getOrNull()
                 }
                 record = record.copy(
                     platform = platform,
@@ -274,7 +326,7 @@ class GameRepository(
                 (record.screenshotsCheckedAt == 0L || now - record.screenshotsCheckedAt > NEGATIVE_RETRY_MILLIS)
             if (includeScreenshots && (!record.screenshotsResolved || retryScreens)) {
                 val resolved = mediaPermits.withPermit {
-                    runCatching { mediaResolver.resolveScreenshots(game, platform) }.getOrNull()
+                    suspendRunCatching { mediaResolver.resolveScreenshots(game, platform) }.getOrNull()
                 }
                 record = record.copy(
                     screenshots = resolved?.value.orEmpty().distinct().take(MAX_SCREENSHOTS),
@@ -310,9 +362,9 @@ class GameRepository(
      * Wikidata items occasionally have no label in either language at the moment they are first
      * seen; this gives cached rows a chance to heal instead of showing an entity id forever.
      */
-    suspend fun repairTitle(game: Game): Game {
+    private suspend fun repairTitleOnWorker(game: Game): Game {
         if (!GameTitles.needsRepair(game.title) || !ENTITY_ID.matches(game.id)) return game
-        val entity = runCatching { wikidata.entities(listOf(game.id)) }.getOrNull()?.get(game.id)
+        val entity = suspendRunCatching { wikidata.entities(listOf(game.id)) }.getOrNull()?.get(game.id)
             ?: return game
         val title = WikidataDataSource.resolveTitle(entity, null)
         if (title.isEmpty()) return game
@@ -344,6 +396,74 @@ class GameRepository(
             val rows = games.map { CachedGameEntity(it.id, serializer.encode(it), now) }
             gameCacheDao.upsert(rows)
             gameCacheDao.trimTo(MAX_CACHED_GAMES)
+        }
+    }
+
+    /**
+     * Fetches the full article lead for a game first stored from a rail, where only a short
+     * extract is requested. Returns the updated game, or null when nothing longer is available.
+     */
+    private suspend fun loadFullDescriptionOnWorker(game: Game): Game? {
+        val truncated = game.description.trimEnd().let { it.endsWith("...") || it.endsWith("…") }
+        // Long enough and complete: nothing to fetch. Descriptions cached before the whole lead
+        // was requested end in "..." and are fetched again.
+        if (game.description.length >= FULL_DESCRIPTION_THRESHOLD && !truncated) return null
+        val extract = bestDescription(game) ?: return null
+        if (extract.length <= game.description.length) return null
+        // Re-read so a cover resolved meanwhile is not overwritten by the copy passed in.
+        val current = loadCached(game.id) ?: game
+        val updated = current.copy(description = extract)
+        cacheGames(listOf(updated))
+        return updated
+    }
+
+    /** Stores a description translation with the cached game, keeping whatever else it has. */
+    suspend fun saveTranslation(game: Game, translation: String): Game {
+        val current = loadCached(game.id) ?: game
+        val updated = current.copy(
+            description = game.description,
+            translatedDescription = translation,
+            translatedDescriptionOf = game.description.hashCode(),
+        )
+        cacheGames(listOf(updated))
+        return updated
+    }
+
+    /**
+     * The fullest description available, preferring Ukrainian.
+     *
+     * The Ukrainian article wins unless it is a stub; then the longer of the two languages does,
+     * since two sentences in Ukrainian tell the user less than a full English lead. With no article
+     * worth reading in either, a PC game falls back to its store description.
+     */
+    private suspend fun bestDescription(game: Game): String? {
+        val uk = game.ukWikiTitle?.let {
+            wikipedia.articleSummary(it, "uk", lightweight = false)?.extract
+        }.orEmpty()
+        if (uk.length >= UK_STUB_LENGTH) return uk
+        val en = game.enWikiTitle?.let {
+            wikipedia.articleSummary(it, "en", lightweight = false)?.extract
+        }.orEmpty()
+        val wiki = if (en.length > uk.length * 2) en else uk.ifEmpty { en }
+        if (wiki.length >= STORE_FALLBACK_BELOW) return wiki
+        val store = storeDescription?.let { fetch -> suspendRunCatching { fetch(game) }.getOrNull() }.orEmpty()
+        return listOf(wiki, store).maxBy { it.length }.takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * Folds what is already known about each game into a freshly fetched copy.
+     *
+     * A search hit carries only Wikidata facts and a short extract. Writing it over the cached
+     * record discarded artwork that had already been resolved, the platform the user picked, and —
+     * for games first seen on the discovery rail — replaced the full description with the short one.
+     */
+    private suspend fun mergeWithCache(games: List<Game>): List<Game> {
+        if (games.isEmpty()) return games
+        val existing = gameCacheDao.byIds(games.map { it.id })
+        if (existing.isEmpty()) return games
+        return withContext(Dispatchers.Default) {
+            val byId = existing.mapNotNull { serializer.decode(it.payload) }.associateBy { it.id }
+            games.map { fresh -> byId[fresh.id]?.let { mergeGame(cached = it, fresh = fresh) } ?: fresh }
         }
     }
 
@@ -386,18 +506,35 @@ class GameRepository(
      * Wikidata often holds separate items per region or per platform for the same game; keying on
      * normalised title plus year merges them while keeping genuinely different entries apart.
      */
-    suspend fun rankAndDedupe(games: List<Game>, query: String): List<Game> =
+    /**
+     * @param fullTextRank each game's position in Wikidata's full-text results, if it was there:
+     *   among titles that match the query equally well, the better-known game comes first.
+     */
+    suspend fun rankAndDedupe(
+        games: List<Game>,
+        query: String,
+        fullTextRank: Map<String, Int> = emptyMap(),
+    ): List<Game> =
         withContext(Dispatchers.Default) {
+            fun score(game: Game) = relevance(game, query) +
+                (fullTextRank[game.id]?.let { (FULL_TEXT_BONUS - it * 2).coerceAtLeast(0) } ?: 0)
             val best = LinkedHashMap<String, Game>()
             for (game in games) {
                 val key = "${normalizeLoose(cleanTitleForMedia(game.originalTitle.ifEmpty { game.title }))}|${game.year ?: ""}"
                 val current = best[key]
-                if (current == null || relevance(game, query) > relevance(current, query)) {
+                if (current == null || score(game) > score(current)) {
                     best[key] = game
                 }
             }
-            best.values.sortedByDescending { relevance(it, query) }
+            best.values.sortedByDescending { score(it) }
         }
+
+    private fun <T> interleave(first: List<T>, second: List<T>): List<T> = buildList {
+        for (index in 0 until maxOf(first.size, second.size)) {
+            first.getOrNull(index)?.let(::add)
+            second.getOrNull(index)?.let(::add)
+        }
+    }
 
     private fun relevance(game: Game, query: String): Int {
         val target = normalizeLoose(cleanTitleForMedia(query))
@@ -418,7 +555,66 @@ class GameRepository(
         return score
     }
 
-    private companion object {
+    internal companion object {
+        /** See [mergeWithCache]. Facts come from [fresh]; what was learned later comes from [cached]. */
+        fun mergeGame(cached: Game, fresh: Game): Game {
+            val media = (cached.mediaByPlatform.keys + fresh.mediaByPlatform.keys).associateWith { key ->
+                val old = cached.mediaByPlatform[key]
+                val new = fresh.mediaByPlatform[key]
+                when {
+                    old == null -> new!!
+                    new == null -> old
+                    new.lastCheckedAt >= old.lastCheckedAt -> new
+                    else -> old
+                }
+            }
+            return fresh.copy(
+                description = if (cached.description.length > fresh.description.length) {
+                    cached.description
+                } else {
+                    fresh.description
+                },
+                provisionalCover = fresh.provisionalCover ?: cached.provisionalCover,
+                provisionalCoverFilename = if (fresh.provisionalCover != null) {
+                    fresh.provisionalCoverFilename
+                } else {
+                    cached.provisionalCoverFilename
+                },
+                translatedDescription = fresh.translatedDescription.ifBlank { cached.translatedDescription },
+                translatedDescriptionOf = if (fresh.translatedDescription.isNotBlank()) {
+                    fresh.translatedDescriptionOf
+                } else {
+                    cached.translatedDescriptionOf
+                },
+                selectedPlatform = cached.selectedPlatform
+                    .takeIf { it.isNotEmpty() && it in fresh.platforms }
+                    ?: fresh.selectedPlatform,
+                mediaByPlatform = media,
+            )
+        }
+
+        private val MediaRecord.lastCheckedAt: Long
+            get() = maxOf(boxArtCheckedAt, screenshotsCheckedAt)
+
+        /** A Ukrainian lead shorter than this is a stub; the English one is consulted too. */
+        const val UK_STUB_LENGTH = 300
+
+        /** Full-text hits asked for alongside the prefix search. */
+        const val FULL_TEXT_LIMIT = 24
+
+        /**
+         * Bonus for the top full-text hit, shrinking by 2 per place. Below an exact title match
+         * (120) so "Fez" still finds Fez first, but enough to order the many equal "contains the
+         * word" matches by how well-known they are.
+         */
+        const val FULL_TEXT_BONUS = 40
+
+        /** Below this, no article says enough and the store description is tried. */
+        const val STORE_FALLBACK_BELOW = 200
+
+        /** Rails request 700 characters; anything shorter than this may be a truncated lead. */
+        const val FULL_DESCRIPTION_THRESHOLD = 760
+
         const val MEDIA_CONCURRENCY = 3
         const val ENRICH_CONCURRENCY = 4
         const val MAX_CACHED_GAMES = 180

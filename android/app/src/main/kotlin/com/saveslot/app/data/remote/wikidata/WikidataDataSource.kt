@@ -1,5 +1,6 @@
 package com.saveslot.app.data.remote.wikidata
 
+import com.saveslot.app.core.coroutines.suspendRunCatching
 import com.saveslot.app.core.net.HttpClient
 import com.saveslot.app.core.net.asArray
 import com.saveslot.app.core.net.asString
@@ -51,13 +52,34 @@ class WikidataDataSource(
         }
     }
 
+    /**
+     * Full-text search over video games only (CirrusSearch with a P31 filter), in relevance order.
+     *
+     * `wbsearchentities` matches the start of a label or alias, so "zelda" never reaches "The
+     * Legend of Zelda: Breath of the Wild"; this finds words anywhere in labels, aliases and
+     * descriptions, and its order favours well-known, well-described games.
+     */
+    suspend fun searchGames(query: String, limit: Int): List<WikidataHit> {
+        val classes = GAME_CLASSES.joinToString("|") { "P31=$it" }
+        val url = buildString {
+            append("$API?action=query&list=search&format=json&origin=*&srnamespace=0")
+            append("&srprop=&srlimit=$limit")
+            append("&srsearch=${"$query haswbstatement:$classes".urlEncoded()}")
+        }
+        val payload = httpClient.getJson(url, timeoutMillis = 9_000)
+        return payload["query"]["search"].asArray.mapNotNull { hit ->
+            val id = hit["title"].asString?.takeIf { ENTITY_ID.matches(it) } ?: return@mapNotNull null
+            WikidataHit(id = id, label = null, description = null)
+        }
+    }
+
     /** Full entities including claims and sitelinks, for the two languages the app renders. */
     suspend fun entities(ids: List<String>): Map<String, JsonElement> {
         if (ids.isEmpty()) return emptyMap()
         val url = buildString {
             append("$API?action=wbgetentities&format=json&origin=*")
             append("&props=labels|aliases|descriptions|claims|sitelinks")
-            append("&languages=uk|en&sitefilter=ukwiki|enwiki")
+            append("&languages=uk|en|mul&sitefilter=ukwiki|enwiki")
             append("&ids=${ids.joinToString("|")}")
         }
         val payload = httpClient.getJson(url, timeoutMillis = 12_000)
@@ -74,9 +96,9 @@ class WikidataDataSource(
         ids.distinct().chunked(50).forEach { chunk ->
             val url = buildString {
                 append("$API?action=wbgetentities&format=json&origin=*&props=labels")
-                append("&languages=uk|en&ids=${chunk.joinToString("|")}")
+                append("&languages=uk|en|mul&ids=${chunk.joinToString("|")}")
             }
-            val payload = runCatching { httpClient.getJson(url, timeoutMillis = 10_000) }.getOrNull()
+            val payload = suspendRunCatching { httpClient.getJson(url, timeoutMillis = 10_000) }.getOrNull()
                 ?: return@forEach
             payload["entities"].objectValues().forEach { entity ->
                 val id = entity["id"].asString ?: return@forEach
@@ -84,6 +106,9 @@ class WikidataDataSource(
                     listOf(
                         entity["labels"]["uk"]["value"].asString,
                         entity["labels"]["en"]["value"].asString,
+                        // Since 2024 many entities (consoles among them: "PlayStation") carry
+                        // their name only as a language-neutral "mul" label.
+                        entity["labels"]["mul"]["value"].asString,
                         entity["sitelinks"]["ukwiki"]["title"].asString,
                         entity["sitelinks"]["enwiki"]["title"].asString,
                         id,
@@ -136,7 +161,7 @@ class WikidataDataSource(
         if (label.isBlank()) return null
         val hits = buildList {
             for (language in listOf("uk", "en")) {
-                runCatching { addAll(search(label, language, limit = 10)) }
+                suspendRunCatching { addAll(search(label, language, limit = 10)) }
             }
         }.distinctBy { it.id }
         val target = normalizeLoose(label)
@@ -172,7 +197,34 @@ class WikidataDataSource(
         private val ENTITY_SUFFIX = Regex("Q\\d+$")
 
         /** Wikidata classes that count as a game: video game, visual novel, mod, game expansion. */
-        private val GAME_CLASSES = setOf("Q7889", "Q7058673", "Q115123401", "Q1066707")
+        /**
+         * Instance-of classes accepted as games: video game, video game remaster, downloadable
+         * content, and expansion pack. "Video game series" (Q7058673) is deliberately absent — a
+         * franchise is not something one can play, collect or seat in the slot.
+         */
+        private val ENTITY_ID = Regex("^Q\\d+$")
+
+        private val GAME_CLASSES = setOf("Q7889", "Q65963104", "Q1066707", "Q209163")
+
+        /** Series, media franchises and characters that share a game's name. */
+        private val YOUTUBE_ID = Regex("^[A-Za-z0-9_-]{11}$")
+
+        /**
+         * Things named after a game: series and franchises, soundtracks and albums, films, shows,
+         * anime, manga and books. Their descriptions often say "video game" ("music from the video
+         * game Final Fantasy IX"), so the class has to rule them out.
+         */
+        private val NON_GAME_CLASSES = setOf(
+            "Q7058673", "Q196600", "Q1569167",
+            "Q482994", "Q217199", "Q100749465", "Q2188189", "Q105543609", "Q134556",
+            "Q11424", "Q202866", "Q24856", "Q5398426", "Q581714", "Q1107", "Q21198342",
+            "Q7725634", "Q47461344", "Q571", "Q1004", "Q8274",
+        )
+        private val NON_GAME_DESCRIPTION = Regex(
+            "(video game series|game series|franchise|серія відеоігор|серія ігор|медіафраншиза|франшиза|" +
+                "soundtrack|music from|music of|\\balbum\\b|саундтрек|альбом|музика з)",
+            RegexOption.IGNORE_CASE,
+        )
         private val GAME_DESCRIPTION = Regex(
             "(video game|computer game|arcade game|відеогра|комп'ютерна гра|комп’ютерна гра|гра для|visual novel)",
             RegexOption.IGNORE_CASE,
@@ -188,8 +240,11 @@ class WikidataDataSource(
                     ?: entity["descriptions"]["en"]["value"].asString
                     ?: hit?.description
                 ).orEmpty()
+            val classes = claimEntityIds(entity, "P31")
+            if (classes.any { it in NON_GAME_CLASSES } && classes.none { it in GAME_CLASSES }) return false
+            if (NON_GAME_DESCRIPTION.containsMatchIn(description)) return false
             if (GAME_DESCRIPTION.containsMatchIn(description)) return true
-            return claimEntityIds(entity, "P31").any { it in GAME_CLASSES }
+            return classes.any { it in GAME_CLASSES }
         }
 
         fun claimEntityIds(entity: JsonElement, property: String): List<String> =
@@ -216,11 +271,13 @@ class WikidataDataSource(
         /** Best display title, falling back through labels, sitelinks, aliases and description. */
         fun resolveTitle(entity: JsonElement, hit: WikidataHit?): String {
             val aliases = entity["aliases"]["uk"].asArray.mapNotNull { it["value"].asString } +
-                entity["aliases"]["en"].asArray.mapNotNull { it["value"].asString }
+                entity["aliases"]["en"].asArray.mapNotNull { it["value"].asString } +
+                entity["aliases"]["mul"].asArray.mapNotNull { it["value"].asString }
             return GameTitles.chooseBest(
                 listOf(
                     entity["labels"]["uk"]["value"].asString,
                     entity["labels"]["en"]["value"].asString,
+                    entity["labels"]["mul"]["value"].asString,
                     hit?.label,
                     entity["sitelinks"]["ukwiki"]["title"].asString,
                     entity["sitelinks"]["enwiki"]["title"].asString,
@@ -241,7 +298,10 @@ class WikidataDataSource(
         ): Game? {
             val id = entity["id"].asString ?: return null
             val title = resolveTitle(entity, hit).ifEmpty { GameTitles.PENDING_TITLE }
+            // The title artwork is looked up by. A "mul" label is the language-neutral name, which
+            // for games is the Latin-script one stores and archives use.
             val englishTitle = entity["labels"]["en"]["value"].asString
+                ?: entity["labels"]["mul"]["value"].asString
             val description = description(entity, hit)
             // Release dates arrive as "+1998-11-21T00:00:00Z"; the earliest one is the debut year.
             val year = claimTimes(entity, "P577")
@@ -252,9 +312,10 @@ class WikidataDataSource(
                 claimEntityIds(entity, "P400").map { labels[it] ?: it },
                 isPlatform = true,
             )
-            val genres = PlatformNames.sanitize(
-                claimEntityIds(entity, "P136").map { labels[it] ?: it },
-                isPlatform = false,
+            val genres = PlatformNames.genres(
+                claimEntityIds(entity, "P136")
+                    .filterNot { it in PlatformNames.EXCLUDED_GENRE_IDS }
+                    .map { labels[it] ?: it },
             )
             return Game(
                 id = id,
@@ -262,7 +323,8 @@ class WikidataDataSource(
                 originalTitle = englishTitle ?: title,
                 aliases = (
                     entity["aliases"]["uk"].asArray.mapNotNull { it["value"].asString } +
-                        entity["aliases"]["en"].asArray.mapNotNull { it["value"].asString }
+                        entity["aliases"]["en"].asArray.mapNotNull { it["value"].asString } +
+                        entity["aliases"]["mul"].asArray.mapNotNull { it["value"].asString }
                     ).distinct().take(16),
                 description = description,
                 year = year,
@@ -281,6 +343,7 @@ class WikidataDataSource(
                     isPlatform = false,
                 ),
                 steamAppId = claimStrings(entity, "P1733").firstOrNull(),
+                youtubeVideoIds = claimStrings(entity, "P1651").filter { YOUTUBE_ID.matches(it) }.take(4),
                 commonsCategory = claimStrings(entity, "P373").firstOrNull(),
                 provisionalCover = imageFilename?.let { commonsImageUrl(it, width = 900) },
                 provisionalCoverFilename = imageFilename,

@@ -56,6 +56,35 @@ fun SectionHeading(
     }
 }
 
+/** A tab's own title: a printed eyebrow, a large display title, an optional line beneath. */
+@Composable
+fun ScreenTitle(
+    eyebrow: String,
+    title: String,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    action: (@Composable () -> Unit)? = null,
+) {
+    Row(modifier = modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Eyebrow(eyebrow)
+            Text(
+                text = title,
+                style = MaterialTheme.typography.displaySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            subtitle?.let {
+                Text(
+                    text = it,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = LocalSaveSlotColors.current.muted,
+                )
+            }
+        }
+        action?.invoke()
+    }
+}
+
 /** Rounded panel used for grouped content on the settings and detail screens. */
 @Composable
 fun ConsolePanel(
@@ -66,10 +95,10 @@ fun ConsolePanel(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(20.dp))
             .background(MaterialTheme.colorScheme.surface)
-            .border(1.dp, extraColors.lineSoft, RoundedCornerShape(16.dp))
-            .padding(16.dp),
+            .border(1.dp, extraColors.lineSoft, RoundedCornerShape(20.dp))
+            .padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
         content = content,
     )
@@ -169,5 +198,21 @@ fun InlineStatus(text: String, modifier: Modifier = Modifier) {
         style = MaterialTheme.typography.bodySmall,
         color = LocalSaveSlotColors.current.muted,
         modifier = modifier,
+    )
+}
+
+/** Asks before a note — the user's own writing, which cannot be re-fetched — is deleted. */
+@Composable
+fun ConfirmDeleteNoteDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Видалити нотатку?") },
+        text = { Text("Нотатку буде видалено назавжди.") },
+        confirmButton = {
+            androidx.compose.material3.TextButton(onClick = onConfirm) { Text("Видалити") }
+        },
+        dismissButton = {
+            androidx.compose.material3.TextButton(onClick = onDismiss) { Text("Скасувати") }
+        },
     )
 }

@@ -1,5 +1,6 @@
 package com.saveslot.app.data.repository
 
+import com.saveslot.app.core.text.PlatformNames
 import com.saveslot.app.data.local.TaxonomyDao
 import com.saveslot.app.data.local.TaxonomyTermEntity
 import com.saveslot.app.domain.model.Game
@@ -31,7 +32,8 @@ class TaxonomyRepository(
     ) { platformRows, genreRows ->
         Taxonomy(
             platforms = merge(DEFAULT_PLATFORMS, platformRows.map { it.value }),
-            genres = merge(DEFAULT_GENRES, genreRows.map { it.value }),
+            // Through PlatformNames.genres so terms learned before a genre was excluded vanish too.
+            genres = merge(DEFAULT_GENRES, PlatformNames.genres(genreRows.map { it.value })),
             updatedAt = (platformRows + genreRows).maxOfOrNull { it.updatedAt } ?: 0L,
         )
     }

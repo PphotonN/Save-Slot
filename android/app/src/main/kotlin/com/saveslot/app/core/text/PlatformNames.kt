@@ -205,6 +205,17 @@ object PlatformNames {
         return if (bestScore > 0) bestPlatform else platforms.first()
     }
 
+    /**
+     * Genre claims that describe a game's cast or themes rather than how it plays. Product decision:
+     * the app does not show them as genre chips or offer them as search filters.
+     */
+    val EXCLUDED_GENRE_IDS = setOf("Q85422949", "Q85341917")
+    private val EXCLUDED_GENRE_LABEL = Regex("(lgbt|лгбт)", RegexOption.IGNORE_CASE)
+
+    /** Genre list for display and filtering: sanitised, minus [EXCLUDED_GENRE_IDS] by label. */
+    fun genres(values: List<String>): List<String> =
+        sanitize(values, isPlatform = false).filterNot { EXCLUDED_GENRE_LABEL.containsMatchIn(it) }
+
     private val WIKIDATA_ID = Regex("^Q\\d+$", RegexOption.IGNORE_CASE)
     private val GENERIC_LABEL = Regex("^(wikimedia|wikipedia|video game)$", RegexOption.IGNORE_CASE)
     private val EXCLUSIVITY = Regex("(only|exclusively|originally|спочатку|лише|ексклюзивно)", RegexOption.IGNORE_CASE)

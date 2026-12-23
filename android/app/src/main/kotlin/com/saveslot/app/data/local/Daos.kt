@@ -124,6 +124,9 @@ interface CollectionDao {
     @Query("SELECT * FROM collection_entries WHERE gameId = :gameId")
     suspend fun entry(gameId: String): CollectionEntryEntity?
 
+    @Query("SELECT * FROM collection_entries")
+    suspend fun allEntries(): List<CollectionEntryEntity>
+
     @Upsert
     suspend fun upsert(entry: CollectionEntryEntity)
 
@@ -147,6 +150,12 @@ interface CollectionDao {
 
     @Query("DELETE FROM notes WHERE id = :noteId")
     suspend fun deleteNote(noteId: String)
+
+    @Query("SELECT gameId FROM notes WHERE id = :noteId")
+    suspend fun noteGameId(noteId: String): String?
+
+    @Query("SELECT COUNT(*) FROM notes WHERE gameId = :gameId")
+    suspend fun noteCount(gameId: String): Int
 
     @Query("DELETE FROM notes")
     suspend fun clearNotes()

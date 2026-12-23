@@ -1,8 +1,10 @@
 package com.saveslot.app.data.remote.media
 
+import com.saveslot.app.core.coroutines.suspendRunCatching
 import androidx.collection.LruCache
 import com.saveslot.app.core.net.HttpClient
 import com.saveslot.app.core.net.asArray
+import com.saveslot.app.core.net.asBoolean
 import com.saveslot.app.core.net.asString
 import com.saveslot.app.core.net.get
 import com.saveslot.app.core.text.PlatformNames
@@ -14,6 +16,7 @@ import com.saveslot.app.data.remote.wikidata.urlEncoded
 import com.saveslot.app.domain.model.DataSource
 import com.saveslot.app.domain.model.Game
 import com.saveslot.app.domain.model.SourceStatus
+import com.saveslot.app.domain.model.Trailer
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonElement
@@ -32,6 +35,25 @@ class SteamProvider(
 ) {
 
     private val appIdCache = LruCache<String, String>(128)
+
+    private companion object {
+        const val MAX_TRAILERS = 6
+        const val MAX_DESCRIPTION = 1_800
+
+        private val BLOCK_TAGS = Regex("(?i)<\\s*(br|/p|/li|/h\\d)\\s*/?>")
+        private val ANY_TAG = Regex("<[^>]+>")
+
+        /** Store descriptions are HTML with images and headings; keep the prose and paragraphs. */
+        fun htmlToText(html: String): String =
+            androidx.core.text.HtmlCompat.fromHtml(
+                html.replace(BLOCK_TAGS, "\n").replace(Regex("(?i)<img[^>]*>"), ""),
+                androidx.core.text.HtmlCompat.FROM_HTML_MODE_LEGACY,
+            ).toString()
+                .replace(ANY_TAG, "")
+                .replace(Regex("[ \\t\u00A0]+"), " ")
+                .replace(Regex("\\n\\s*\\n+"), "\n\n")
+                .trim()
+    }
     private val appIdLock = Mutex()
 
     suspend fun resolveAppId(game: Game, platform: String): String? {
@@ -43,7 +65,7 @@ class SteamProvider(
         return appIdLock.withLock {
             appIdCache[key]?.let { return@withLock it }
             statusTracker.set(DataSource.Steam, SourceStatus.Loading)
-            val payload = runCatching {
+            val payload = suspendRunCatching {
                 val term = cleanTitleForMedia(game.originalTitle.ifEmpty { game.title }).urlEncoded()
                 httpClient.getJson(
                     "https://store.steampowered.com/api/storesearch/?term=$term&l=english&cc=us",
@@ -61,19 +83,13 @@ class SteamProvider(
                 year = game.year,
                 activePlatform = platform,
             )
-            val target = normalizeLoose(game.originalTitle.ifEmpty { game.title })
-            val ranked = payload["items"].asArray.mapNotNull { item ->
+            // Only the game's own listing counts; see TitleMatcher.storefrontMatch. The store's
+            // relevance order breaks ties between equally good names.
+            val resolved = payload["items"].asArray.mapNotNull { item ->
                 val id = item["id"].asString ?: return@mapNotNull null
                 val name = item["name"].asString ?: return@mapNotNull null
-                val normalized = normalizeLoose(name)
-                var score = if (normalized == target) 100 else 0
-                if (matcher.installmentMismatch(normalized)) score -= 160
-                if (normalized.contains(target) || target.contains(normalized)) score += 45
-                score += matcher.keywordHits(normalized) * 8
-                id to score
-            }.sortedByDescending { it.second }
-
-            val resolved = ranked.firstOrNull()?.takeIf { it.second >= 16 }?.first
+                (id to matcher.storefrontMatch(name)).takeIf { it.second > 0 }
+            }.maxByOrNull { it.second }?.first
             if (resolved != null) {
                 appIdCache.put(key, resolved)
                 statusTracker.set(DataSource.Steam, SourceStatus.Online)
@@ -106,13 +122,73 @@ class SteamProvider(
         return found
     }
 
+    /**
+     * The store's description, in Ukrainian where the publisher provided one (Steam falls back to
+     * English otherwise), as plain text.
+     */
+    suspend fun description(game: Game): String? {
+        val pc = game.platforms.firstOrNull { PlatformNames.isPc(it) }
+            ?: if (game.steamAppId != null) "Windows" else return null
+        val appId = resolveAppId(game, pc) ?: return null
+        val payload = httpClient.getJson(
+            "https://store.steampowered.com/api/appdetails?appids=${appId.urlEncoded()}" +
+                "&filters=basic&l=ukrainian&cc=ua",
+            timeoutMillis = 4_000,
+        )
+        val data = payload[appId]["data"]
+        val about = htmlToText(data["about_the_game"].asString.orEmpty())
+        val short = htmlToText(data["short_description"].asString.orEmpty())
+        return (if (about.length > short.length) about else short)
+            .take(MAX_DESCRIPTION)
+            .takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * The game's store trailers, highlighted ones first.
+     *
+     * Steam serves trailers as adaptive streams now (HLS and DASH); older entries also list
+     * progressive MP4/WebM files, kept as a fallback. Only the URLs are fetched — the player streams.
+     */
+    suspend fun trailers(game: Game): List<Trailer> {
+        // Trailers are the same for every release, so any PC version of the game will do.
+        val pc = game.platforms.firstOrNull { PlatformNames.isPc(it) }
+            ?: if (game.steamAppId != null) "Windows" else return emptyList()
+        val appId = resolveAppId(game, pc) ?: return emptyList()
+        return suspendRunCatching {
+            val payload = httpClient.getJson(
+                "https://store.steampowered.com/api/appdetails?appids=${appId.urlEncoded()}" +
+                    "&filters=movies&l=english&cc=us",
+                timeoutMillis = 4_000,
+            )
+            payload[appId]["data"]["movies"].asArray
+                .sortedByDescending { it["highlight"].asBoolean }
+                .mapNotNull { movie ->
+                    val stream = movie["hls_h264"].asString
+                        ?: movie["dash_h264"].asString
+                        ?: movie["mp4"]["max"].asString
+                        ?: movie["mp4"]["480"].asString
+                        ?: movie["webm"]["max"].asString
+                        ?: return@mapNotNull null
+                    Trailer(
+                        title = movie["name"].asString.orEmpty(),
+                        thumbnailUrl = movie["thumbnail"].asString,
+                        streamUrl = stream,
+                    )
+                }
+                .take(MAX_TRAILERS)
+        }.getOrDefault(emptyList())
+    }
+
     suspend fun screenshots(game: Game, platform: String): List<String> {
         val appId = resolveAppId(game, platform) ?: return emptyList()
         statusTracker.set(DataSource.Steam, SourceStatus.Loading)
-        return runCatching {
+        return suspendRunCatching {
             val payload = httpClient.getJson(
-                "https://store.steampowered.com/api/appdetails?appids=${appId.urlEncoded()}&l=english&cc=us",
-                timeoutMillis = 2_300,
+                // Only the screenshots block: the full app card is tens of kilobytes and timed out
+                // on mobile networks, leaving the gallery empty.
+                "https://store.steampowered.com/api/appdetails?appids=${appId.urlEncoded()}" +
+                    "&filters=screenshots&l=english&cc=us",
+                timeoutMillis = 4_500,
             )
             val urls = payload[appId]["data"]["screenshots"].asArray
                 .mapNotNull { it["path_full"].asString ?: it["path_thumbnail"].asString }
@@ -149,7 +225,7 @@ class GogProvider(
             catalogCache[key]?.let { return@withLock it }
             statusTracker.set(DataSource.Gog, SourceStatus.Loading)
             val title = cleanTitleForMedia(game.originalTitle.ifEmpty { game.title })
-            val payload = runCatching {
+            val payload = suspendRunCatching {
                 httpClient.getJson(
                     "https://catalog.gog.com/v1/catalog?query=like:${title.urlEncoded()}" +
                         "&limit=12&countryCode=US&locale=en-US&currencyCode=USD",
@@ -167,27 +243,18 @@ class GogProvider(
                 year = game.year,
                 activePlatform = platform,
             )
-            val target = normalizeLoose(title)
             // The endpoint's result key has changed names over time; accept any of them.
             val products = listOf("products", "items", "results")
                 .firstNotNullOfOrNull { payload[it]?.asArray?.takeIf { list -> list.isNotEmpty() } }
                 .orEmpty()
 
-            val ranked = products.mapNotNull { product ->
-                val productTitle = normalizeLoose(
-                    product["title"].asString
-                        ?: product["name"].asString
-                        ?: product["productTitle"].asString
-                        ?: return@mapNotNull null,
-                )
-                var score = if (productTitle == target) 120 else 0
-                if (matcher.installmentMismatch(productTitle)) score -= 180
-                if (productTitle.contains(target) || target.contains(productTitle)) score += 50
-                score += matcher.keywordHits(productTitle) * 7
-                product to score
-            }.sortedByDescending { it.second }
-
-            val best = ranked.firstOrNull()?.takeIf { it.second >= 24 }?.first as? JsonObject
+            val best = products.mapNotNull { product ->
+                val productTitle = product["title"].asString
+                    ?: product["name"].asString
+                    ?: product["productTitle"].asString
+                    ?: return@mapNotNull null
+                (product to matcher.storefrontMatch(productTitle)).takeIf { it.second > 0 }
+            }.maxByOrNull { it.second }?.first as? JsonObject
             if (best != null) {
                 catalogCache.put(key, best)
                 statusTracker.set(DataSource.Gog, SourceStatus.Online)
@@ -275,7 +342,8 @@ class SteamBoxArtProvider(private val steam: SteamProvider) : BoxArtProvider {
 
 class SteamScreenshotProvider(private val steam: SteamProvider) : ScreenshotProvider {
     override val id = "steam"
-    override val timeoutMillis = 3_000L
+    // App-id lookup plus the screenshots request.
+    override val timeoutMillis = 7_000L
     override fun supports(game: Game, platform: String) = PlatformNames.isPc(platform)
     override suspend fun screenshots(game: Game, platform: String) = steam.screenshots(game, platform)
 }

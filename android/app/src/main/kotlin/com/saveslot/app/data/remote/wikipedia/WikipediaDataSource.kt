@@ -1,5 +1,6 @@
 package com.saveslot.app.data.remote.wikipedia
 
+import com.saveslot.app.core.coroutines.suspendRunCatching
 import androidx.collection.LruCache
 import com.saveslot.app.core.net.HttpClient
 import com.saveslot.app.core.net.asArray
@@ -79,19 +80,23 @@ class WikipediaDataSource(
         title: String,
         language: String,
         lightweight: Boolean,
-    ): ArticleSummary? = runCatching {
+    ): ArticleSummary? = suspendRunCatching {
         statusTracker.set(DataSource.Wikipedia, SourceStatus.Loading)
         val url = buildString {
             append("https://$language.wikipedia.org/w/api.php?origin=*&action=query&format=json")
             append("&formatversion=2&prop=extracts|pageimages&exintro=1&explaintext=1")
-            append("&exchars=${if (lightweight) 700 else 1800}")
-            append("&piprop=thumbnail&pithumbsize=900&titles=${title.urlEncoded()}")
+            // Rails want a teaser; the game page wants the whole lead section, which exchars
+            // would cut mid-sentence with "...".
+            if (lightweight) append("&exchars=700")
+            append("&piprop=thumbnail&pilicense=any&pithumbsize=900&titles=${title.urlEncoded()}")
         }
         val payload = httpClient.getJson(url, timeoutMillis = 10_000)
         val page = payload["query"]["pages"][0]
         statusTracker.set(DataSource.Wikipedia, SourceStatus.Online)
         ArticleSummary(
-            extract = page["extract"].asString?.let(::cleanExtract),
+            extract = page["extract"].asString?.let(::cleanExtract)?.let { text ->
+                if (lightweight) text else trimAtSentence(text, MAX_FULL_EXTRACT)
+            },
             thumbnailUrl = page["thumbnail"]["source"].asString,
         )
     }.getOrElse {
@@ -100,14 +105,27 @@ class WikipediaDataSource(
     }
 
     /** The article's own lead image, sized for use as a cover candidate. */
-    suspend fun pageImage(title: String, language: String): String? = runCatching {
+    suspend fun pageImage(title: String, language: String): String? = suspendRunCatching {
         val url = buildString {
             append("https://$language.wikipedia.org/w/api.php?origin=*&action=query&format=json")
-            append("&formatversion=2&prop=pageimages&piprop=thumbnail&pithumbsize=1000")
+            append("&formatversion=2&prop=pageimages&piprop=thumbnail&pilicense=any&pithumbsize=1000")
             append("&titles=${title.urlEncoded()}")
         }
         httpClient.getJson(url, timeoutMillis = 3_200)["query"]["pages"][0]["thumbnail"]["source"].asString
     }.getOrNull()
+
+    /** Article titles of a Wikidata item in the given Wikipedias, by language code. */
+    suspend fun sitelinks(entityId: String, languages: List<String>): Map<String, String> = suspendRunCatching {
+        val url = buildString {
+            append("https://www.wikidata.org/w/api.php?origin=*&action=wbgetentities&format=json")
+            append("&props=sitelinks&ids=${entityId.urlEncoded()}")
+            append("&sitefilter=${languages.joinToString("|") { "${it}wiki" }.urlEncoded()}")
+        }
+        val links = httpClient.getJson(url, timeoutMillis = 2_000)["entities"][entityId]["sitelinks"]
+        languages.mapNotNull { language ->
+            links["${language}wiki"]["title"].asString?.let { language to it }
+        }.toMap()
+    }.getOrDefault(emptyMap())
 
     /** Every image file an article embeds, as raw file titles. */
     suspend fun articleImageNames(
@@ -115,7 +133,7 @@ class WikipediaDataSource(
         language: String,
         limit: Int,
         timeoutMillis: Long,
-    ): List<String> = runCatching {
+    ): List<String> = suspendRunCatching {
         val url = buildString {
             append("https://$language.wikipedia.org/w/api.php?origin=*&action=query&format=json")
             append("&formatversion=2&prop=images&imlimit=$limit&titles=${title.urlEncoded()}")
@@ -132,7 +150,7 @@ class WikipediaDataSource(
         timeoutMillis: Long,
     ): List<WikiImage> {
         if (fileTitles.isEmpty()) return emptyList()
-        return runCatching {
+        return suspendRunCatching {
             val url = buildString {
                 append("https://$language.wikipedia.org/w/api.php?origin=*&action=query&format=json")
                 append("&formatversion=2&prop=imageinfo&iiprop=url|size|mime&iiurlwidth=$thumbWidth")
@@ -190,7 +208,7 @@ class WikipediaDataSource(
 
         val target = normalizeLoose(baseTitle)
         for (query in queries) {
-            val payload = runCatching {
+            val payload = suspendRunCatching {
                 val url = buildString {
                     append("https://$language.wikipedia.org/w/api.php?origin=*&action=query&format=json")
                     append("&formatversion=2&generator=search&gsrnamespace=0&gsrlimit=6")
@@ -219,11 +237,25 @@ class WikipediaDataSource(
         return null
     }
 
-    private companion object {
+    internal companion object {
         val GAME_DESCRIPTION = Regex("(video game|computer game|arcade game|відеогра)", RegexOption.IGNORE_CASE)
 
         /** Strips reference markers like "[12]" and collapses whitespace from plain-text extracts. */
+        /** Strips footnote marks and stray spacing, keeping paragraph breaks. */
         fun cleanExtract(text: String): String =
-            text.replace(Regex("\\[\\d+]"), " ").replace(Regex("\\s+"), " ").trim()
+            text.replace(Regex("\\[\\d+]"), " ")
+                .replace(Regex("[ \\t\\u00A0]+"), " ")
+                .replace(Regex(" *\\n[\\s]*"), "\n\n")
+                .trim()
+
+        private const val MAX_FULL_EXTRACT = 4_000
+
+        /** At most [max] characters, ending on a full sentence where one is in reach. */
+        fun trimAtSentence(text: String, max: Int): String {
+            if (text.length <= max) return text
+            val cut = text.substring(0, max)
+            val end = cut.lastIndexOfAny(charArrayOf('.', '!', '?'))
+            return if (end > max / 2) cut.substring(0, end + 1) else cut.trimEnd() + "…"
+        }
     }
 }

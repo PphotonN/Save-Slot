@@ -11,7 +11,7 @@ import androidx.compose.ui.graphics.Color
 
 private val SaveSlotColorScheme = darkColorScheme(
     primary = ConsoleAccent,
-    onPrimary = Color(0xFF241708),
+    onPrimary = Color(0xFF1E0D04),
     primaryContainer = ConsoleAccentSoft,
     onPrimaryContainer = ConsoleAccent,
     secondary = ConsoleGreen,
@@ -24,6 +24,12 @@ private val SaveSlotColorScheme = darkColorScheme(
     onSurfaceVariant = ConsoleMuted,
     surfaceContainer = ConsolePanelRaised,
     surfaceContainerHigh = ConsolePlastic,
+    surfaceContainerHighest = ConsolePlastic,
+    surfaceContainerLow = ConsolePanel,
+    surfaceContainerLowest = ConsoleBackground,
+    secondaryContainer = Color(0xFF16352A),
+    onSecondaryContainer = ConsoleGreen,
+    tertiary = ConsoleGold,
     outline = ConsoleLine,
     outlineVariant = ConsoleLineSoft,
     error = ConsoleDanger,
@@ -36,6 +42,7 @@ data class SaveSlotExtraColors(
     val lineSoft: Color = ConsoleLineSoft,
     val muted: Color = ConsoleMuted,
     val online: Color = ConsoleGreen,
+    val gold: Color = ConsoleGold,
     val danger: Color = ConsoleDanger,
 )
 

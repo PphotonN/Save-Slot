@@ -1,5 +1,6 @@
 package com.saveslot.app.core.net
 
+import com.saveslot.app.core.coroutines.suspendRunCatching
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
@@ -86,7 +87,7 @@ class HttpClient(userAgent: String) {
      * Fetches only response headers. Used to check that an artwork URL exists before a heavier
      * decode, on hosts (Libretro mirrors, storefront CDNs) where a miss is a 404.
      */
-    suspend fun headOk(url: String, timeoutMillis: Long): Boolean = runCatching {
+    suspend fun headOk(url: String, timeoutMillis: Long): Boolean = suspendRunCatching {
         withTimeout(timeoutMillis) {
             okHttp.newCall(
                 Request.Builder().url(url).head().build(),
@@ -105,7 +106,7 @@ class HttpClient(userAgent: String) {
         url: String,
         timeoutMillis: Long,
         maxBytes: Long? = null,
-    ): ByteArray? = runCatching {
+    ): ByteArray? = suspendRunCatching {
         withTimeout(timeoutMillis) {
             val builder = Request.Builder().url(url).get()
             if (maxBytes != null) builder.header("Range", "bytes=0-${maxBytes - 1}")

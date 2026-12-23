@@ -1,17 +1,22 @@
 package com.saveslot.app.ui.viewmodel
 
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.async
+import com.saveslot.app.core.coroutines.suspendRunCatching
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import coil3.ImageLoader
 import coil3.request.ImageRequest
 import coil3.request.allowHardware
+import coil3.size.Size
 import coil3.toBitmap
 import com.saveslot.app.core.log.ImageLog
 import com.saveslot.app.data.repository.SettingsRepository
 import com.saveslot.app.render.CartridgeModel
 import com.saveslot.app.render.CartridgeModelLoader
 import com.saveslot.app.system.HapticsController
+import com.saveslot.app.system.SlotSounds
 import com.saveslot.app.ui.components.FallbackCover
 import com.saveslot.app.ui.components.SlotStageState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -36,6 +41,7 @@ class SlotViewModel(
     private val imageLoader: ImageLoader,
     private val modelLoader: CartridgeModelLoader,
     private val hapticsController: HapticsController,
+    private val sounds: SlotSounds,
     settingsRepository: SettingsRepository,
 ) : ViewModel() {
 
@@ -78,7 +84,7 @@ class SlotViewModel(
 
     init {
         viewModelScope.launch {
-            runCatching { modelLoader.load() }.getOrNull()?.let { model.value = it }
+            suspendRunCatching { modelLoader.load() }.getOrNull()?.let { model.value = it }
         }
     }
 
@@ -98,7 +104,19 @@ class SlotViewModel(
         val request = ++labelRequest
         labelJob?.cancel()
         labelJob = viewModelScope.launch {
-            val loaded = coverUrl?.let { loadBitmap(it) }
+            // A cover already on disk decodes in a blink; one still on the network can take
+            // seconds, and an empty slot for that long reads as broken. Past a short wait the
+            // cartridge goes in with the placeholder label and is relabelled when the cover lands.
+            val pending = coverUrl?.let { url -> async { loadBitmap(url) } }
+            val quick = pending?.let { withTimeoutOrNull(LABEL_WAIT_MILLIS) { it.await() } }
+            if (pending != null && quick == null && pending.isActive && loadedGame.value?.gameId != gameId) {
+                val placeholder = withContext(Dispatchers.Default) { FallbackCover.bitmap() }
+                if (request != labelRequest) return@launch
+                if (loadedGame.value != null) sounds.eject(settings.value.sounds)
+                sounds.slide(settings.value.sounds && !settings.value.reducedMotion)
+                loadedGame.value = LoadedCartridge(gameId = gameId, title = title, cover = placeholder)
+            }
+            val loaded = quick ?: pending?.await()
             // viewModelScope runs on the main thread, and rasterising the placeholder is a real
             // canvas draw, so it is pushed off-thread like any other bitmap work.
             val cover = loaded ?: withContext(Dispatchers.Default) { FallbackCover.bitmap() }
@@ -115,32 +133,59 @@ class SlotViewModel(
                 val action = if (loadedGame.value?.gameId == gameId) "relabel" else "insert"
                 "$action '$title' label=$label ${cover.width}x${cover.height}"
             }
+            if (loadedGame.value?.gameId != gameId) {
+                // A different cartridge is going in (not a relabel): it starts down the guides.
+                if (loadedGame.value != null) sounds.eject(settings.value.sounds)
+                sounds.slide(settings.value.sounds && !settings.value.reducedMotion)
+            }
             loadedGame.value = LoadedCartridge(gameId = gameId, title = title, cover = cover)
         }
     }
 
     fun eject() {
+        // A cover still loading for the cartridge being ejected must not seat it again when it
+        // arrives, so the in-flight request is invalidated along with the slot.
+        labelRequest++
+        labelJob?.cancel()
+        labelJob = null
+        if (loadedGame.value != null) sounds.eject(settings.value.sounds)
         loadedGame.value = null
     }
 
-    fun onInsertComplete() = hapticsController.insert(settings.value.haptics)
+    /** The pulled cartridge crossed the release point (or fell back below it): a detent tick. */
+    fun onPullDetent(released: Boolean) {
+        if (released) hapticsController.tap(settings.value.haptics)
+    }
+
+    fun onInsertComplete() {
+        hapticsController.insert(settings.value.haptics)
+        sounds.latch(settings.value.sounds)
+    }
 
     fun onEjectComplete() = hapticsController.eject(settings.value.haptics)
 
     fun testHaptics() = hapticsController.insert(settings.value.haptics)
 
-    private suspend fun loadBitmap(url: String): android.graphics.Bitmap? = runCatching {
+    private suspend fun loadBitmap(url: String): android.graphics.Bitmap? = suspendRunCatching {
         val request = ImageRequest.Builder(context)
             .data(url)
             // GL texture upload reads the pixels back, which a hardware bitmap disallows.
             .allowHardware(false)
+            // The close-up label spans most of the screen width; past ~1024 px a phone cannot show
+            // the difference, and a full-size scan costs a long decode and a large texture.
+            .size(1024)
             .build()
-        imageLoader.execute(request).image?.toBitmap()
+        imageLoader.execute(request).image?.toBitmap()?.let { cover ->
+            withContext(Dispatchers.Default) { com.saveslot.app.render.LabelArt.compose(cover, maxHeight = 1024) }
+        }
     }.onFailure { error ->
         ImageLog.w(ImageLog.TAG_SLOT, error) { "label fetch threw ${ImageLog.key(url)}" }
     }.getOrNull()
 
     private companion object {
         const val STOP_TIMEOUT_MILLIS = 5_000L
+
+        /** How long the slot waits for the real label before inserting with the placeholder. */
+        const val LABEL_WAIT_MILLIS = 600L
     }
 }
